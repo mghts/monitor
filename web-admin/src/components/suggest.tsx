@@ -88,6 +88,7 @@ export function SuggestInput({ options, empty, label, value, onChange, maxLength
           <Input
             ref={input}
             role="combobox"
+            aria-label={label}
             aria-expanded={shown}
             aria-controls={id}
             aria-autocomplete="list"
