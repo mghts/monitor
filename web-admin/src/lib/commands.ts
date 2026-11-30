@@ -43,6 +43,6 @@ export function uninstallCommand(site: string) {
 
 // Also the same for every node: install.sh reads the token and the hub address
 // from the machine's own env file.
-export function upgradeCommand(site: string) {
-  return scriptCommand(site, () => ["--upgrade"])
+export function upgradeCommand(site: string, managed = false) {
+  return scriptCommand(site, () => managed ? ["--upgrade", "--manage-upgrades"] : ["--upgrade"])
 }

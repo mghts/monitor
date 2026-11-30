@@ -31,6 +31,7 @@ mod db;
 mod frontend;
 mod notify;
 mod recurring;
+mod upgrade;
 mod zone;
 
 use std::collections::HashMap;
@@ -88,6 +89,7 @@ pub struct App {
     /// asks rather than on a timer, so a hub nobody opens makes no outbound
     /// request; see `api::versions`.
     pub releases: Mutex<Releases>,
+    pub(crate) upgrades: Mutex<upgrade::Controller>,
     /// GitHub sign-in callbacks refused before GitHub named an account, one kind
     /// throughout: anyone can send those, and a kind of their choosing each time
     /// would warn each time. A rejection of a real sign-in among them may go to
@@ -121,6 +123,7 @@ impl App {
             themes,
             notes,
             releases: Mutex::default(),
+            upgrades: Mutex::default(),
             github_callbacks: recurring::Recurring::new("checking a GitHub sign-in callback"),
         }
     }
@@ -722,6 +725,7 @@ fn router(app: Shared) -> Router {
         .route("/api/sessions/{id}", delete(api::delete_session))
         .route("/api/settings", get(api::settings).put(api::save_settings))
         .route("/api/version", get(api::versions))
+        .route("/api/agent-upgrades", get(upgrade::status).post(upgrade::start).delete(upgrade::pause))
         .route("/api/notify/test", post(notify::test))
         .route("/api/themes", get(api::themes))
         .route("/api/themes/{short}", delete(api::delete_theme))
@@ -760,6 +764,8 @@ fn router(app: Shared) -> Router {
                 .route("/api/agent/ws", get(agent_ws::handler))
                 .route("/api/agent/echo", get(agent_ws::echo))
                 .route("/api/agent/register", post(api::agent_register))
+                .route("/api/agent/upgrade", get(upgrade::poll).post(upgrade::failed))
+                .route("/api/agent/upgrade/{arch}/{id}", get(upgrade::download))
                 .route("/install.sh", get(install_script))
                 .route("/agent/{arch}", get(agent_binary))
                 .layer(tower_http::limit::RequestBodyLimitLayer::new(64 * 1024))

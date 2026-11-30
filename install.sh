@@ -29,6 +29,7 @@ INSECURE=""
 UNINSTALL=""
 UPGRADE=""
 BINARY=""
+MANAGED=""
 
 while [ $# -gt 0 ]; do
 	# A flag with no argument: under set -u, `$2` aborts with the shell's own
@@ -48,6 +49,8 @@ while [ $# -gt 0 ]; do
 	--insecure) INSECURE=1; shift ;;
 	--uninstall) UNINSTALL=1; shift ;;
 	--upgrade) UPGRADE=1; shift ;;
+	--manage-upgrades) MANAGED=on; shift ;;
+	--no-manage-upgrades) MANAGED=off; shift ;;
 	*) echo "unknown option: $1" >&2; exit 2 ;;
 	esac
 done
@@ -94,7 +97,7 @@ fi
 
 [ -n "$SERVER" ] && { [ -n "$TOKEN" ] || [ -n "$REGISTER" ]; } || {
 	echo "usage: install.sh --server URL (--token TOKEN | --register KEY) [--interval SECONDS] [--iface LIST] [--binary FILE] [--insecure]" >&2
-	echo "       install.sh --upgrade [--iface LIST] [--interval SECONDS] [--binary FILE]" >&2
+	echo "       install.sh --upgrade [--manage-upgrades | --no-manage-upgrades] [--iface LIST] [--interval SECONDS] [--binary FILE]" >&2
 	echo "       install.sh --uninstall" >&2
 	echo "--name NAME names the node --register creates, which is otherwise named after its id. < > \" ' are dropped from it; the panel renames a node freely" >&2
 	echo "--binary FILE installs an agent already placed on this machine instead of downloading it from the hub" >&2
@@ -113,7 +116,7 @@ fi
 if [ -z "$INTERVAL" ]; then
 	INTERVAL=$(cat "$UNIT_FILE" "$RC_FILE" 2>/dev/null | sed -n \
 		-e 's/^ExecStart=.* --interval \([0-9][0-9]*\).*/\1/p' \
-		-e 's/^command_args="--interval \([0-9][0-9]*\).*/\1/p' | tail -n 1)
+		-e 's/^command_args="[^"]*--interval \([0-9][0-9]*\).*/\1/p' | tail -n 1)
 	if [ -n "$INTERVAL" ]; then echo "keeping --interval $INTERVAL from the previous install"; else INTERVAL=1; fi
 fi
 case "$INTERVAL" in "" | *[!0-9]*) echo "interval must be an integer from 1 to 3600" >&2; exit 2 ;; esac
@@ -235,6 +238,19 @@ else
 	exit 1
 fi
 
+if [ -z "$MANAGED" ] && grep -q -F -- '--supervise-agent-updates' "$UNIT_FILE" "$RC_FILE" 2>/dev/null; then
+	MANAGED=on
+fi
+MANAGED_ARG=""
+if [ "$MANAGED" = on ]; then
+	command -v curl >/dev/null 2>&1 || { echo "managed upgrades require curl" >&2; exit 2; }
+	case "$SERVER" in
+	https://*) ;;
+	*) [ -n "$LOCAL" ] || { echo "managed upgrades require HTTPS to the hub" >&2; exit 2; } ;;
+	esac
+	MANAGED_ARG=" --supervise-agent-updates"
+fi
+
 # Alpine ships BusyBox adduser rather than useradd: -S system, -D no password,
 # -H no home.
 add_user() {
@@ -350,6 +366,10 @@ case "$ARCH:$(od -An -tu2 -j18 -N2 "$TMP" | tr -d ' ')" in
 x86_64:62 | aarch64:183) ;;
 *) echo "${BINARY:-the download} is not built for $ARCH; use monitor-agent-$ARCH-unknown-linux-musl" >&2; exit 1 ;;
 esac
+if [ -n "$MANAGED_ARG" ] && ! LC_ALL=C grep -a -q -F -- '--supervise-agent-updates' "$TMP"; then
+	echo "this Agent release does not support managed upgrades" >&2
+	exit 1
+fi
 
 # Kept until the new binary has proved it starts; see not_started. Never over
 # an existing copy: a run that died before that check left an unproven binary
@@ -439,7 +459,7 @@ if [ "$INIT" = openrc ]; then
 #!/sbin/openrc-run
 description="monitor agent"
 command="$BIN"
-command_args="--interval $INTERVAL${INSECURE:+ --insecure}"
+command_args="${MANAGED_ARG# }${MANAGED_ARG:+ }--interval $INTERVAL${INSECURE:+ --insecure}"
 supervisor="supervise-daemon"
 command_user="monitor-agent"
 respawn_delay=5
@@ -456,6 +476,7 @@ depend() {
 # agent's, including one an earlier install left to root.
 start_pre() {
 	checkpath --file --owner monitor-agent --mode 0600 $LOG_FILE
+	${MANAGED_ARG:+checkpath --directory --owner monitor-agent --mode 0700 /var/lib/monitor-agent || return 1}
 	set -a
 	. $ENV_FILE
 	set +a
@@ -473,7 +494,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 EnvironmentFile=$ENV_FILE
-ExecStart=$BIN --interval $INTERVAL${INSECURE:+ --insecure}
+ExecStart=$BIN$MANAGED_ARG --interval $INTERVAL${INSECURE:+ --insecure}
 Restart=always
 RestartSec=5
 # A fixed user rather than DynamicUser=: when the mount namespace cannot be
@@ -485,6 +506,8 @@ User=monitor-agent
 NoNewPrivileges=yes
 RestrictSUIDSGID=yes
 ProtectSystem=strict
+${MANAGED_ARG:+StateDirectory=monitor-agent
+StateDirectoryMode=0700}
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
@@ -500,6 +523,9 @@ MemoryMax=64M
 WantedBy=multi-user.target
 UNIT
 	chmod 0644 "$SERVICE_NEW"
+fi
+if [ -f "$SERVICE_FILE" ]; then
+	cp -p "$SERVICE_FILE" "$STAGE/service.old"
 fi
 
 # Stop an agent already running here before replacing its binary. The service
@@ -531,16 +557,16 @@ else
 	}
 fi
 # The new agent is not running. The binary it replaced is put back and started
-# again before anything is reported, so a failed upgrade leaves the machine
-# reporting as before; the unit and env file just written suit that binary as
-# well, since an upgrade keeps the token and the settings. A first install has
-# nothing to put back.
+# again before anything is reported. Restore the old service definition as
+# well: its binary may predate the managed-upgrade launcher argument.
 not_started() {
 	if [ -f "$BIN.old" ]; then
 		mv -f "$BIN.old" "$BIN"
+		[ ! -f "$STAGE/service.old" ] || mv -f "$STAGE/service.old" "$SERVICE_FILE"
 		if [ "$INIT" = openrc ]; then
 			rc-service monitor-agent restart >/dev/null 2>&1
 		else
+			systemctl daemon-reload
 			systemctl restart monitor-agent
 		fi
 		echo "monitor-agent did not start; see: $1" >&2

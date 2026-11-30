@@ -2117,7 +2117,7 @@ fn fresh_enough(cached: &crate::Releases, now: i64) -> bool {
 
 /// The tag of a repository's latest release, without its leading `v`, or None
 /// where GitHub could not be read, which costs only the update notice.
-async fn latest_tag(app: &App, repo: &str) -> Option<String> {
+pub(crate) async fn latest_tag(app: &App, repo: &str) -> Option<String> {
     let tag = latest_release(app, repo).await.ok()?.tag_name;
     Some(tag.strip_prefix('v').unwrap_or(&tag).to_owned())
 }

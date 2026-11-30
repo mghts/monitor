@@ -28,7 +28,96 @@ export function useVersions() {
   return { versions, reload: load }
 }
 
-const releaseUrl = (repo: string, version: string) => `https://github.com/monitor-probe/${repo}/releases/tag/v${version}`
+const releaseUrl = (repo: string, version: string) => `https://github.com/mghts/${repo}/releases/tag/v${version}`
+
+type UpgradePhase = "waiting" | "active" | "complete" | "failed"
+type UpgradeStatus = {
+  eligible: number
+  job: {
+    version: string
+    running: boolean
+    paused: boolean
+    nodes: { id: number; name: string; phase: UpgradePhase }[]
+  } | null
+}
+
+const phaseLabel: Record<UpgradePhase, string> = { waiting: "待升级", active: "执行中", complete: "已升级", failed: "失败或超时" }
+
+function ManagedUpgrades({ target, bootstrap }: { target: string; bootstrap: string }) {
+  const [status, setStatus] = useState<UpgradeStatus | null>(null)
+  const [busy, setBusy] = useState(false)
+  const load = useCallback((signal?: AbortSignal) =>
+    api<UpgradeStatus>(`/agent-upgrades?version=${encodeURIComponent(target)}`, { signal }).then(setStatus), [target])
+
+  useEffect(() => {
+    const abort = new AbortController()
+    const refresh = () => void load(abort.signal).catch(() => {})
+    refresh()
+    const ticker = window.setInterval(refresh, 5000)
+    return () => {
+      abort.abort()
+      window.clearInterval(ticker)
+    }
+  }, [load])
+
+  async function change(pause: boolean) {
+    setBusy(true)
+    try {
+      await api("/agent-upgrades", pause
+        ? { method: "DELETE" }
+        : { method: "POST", body: JSON.stringify({ version: target }) })
+      await load()
+    } catch (error) {
+      toast.error((error as Error).message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const job = status?.job
+  return (
+    <div className="space-y-3 border-t pt-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h4 className="text-sm font-medium">后台批量升级</h4>
+        {job?.running && !job.paused ? (
+          <Button size="sm" variant="secondary" disabled={busy} onClick={() => void change(true)}>暂停后续升级</Button>
+        ) : (
+          <Button size="sm" disabled={busy || !target || !status?.eligible || !!job?.running} onClick={() => void change(false)}>
+            {busy ? "准备安装包…" : "升级所有符合条件的节点"}
+          </Button>
+        )}
+      </div>
+      <p className="text-xs leading-relaxed text-muted-foreground">
+        {target ? `目标 v${target} · ${status?.eligible ?? 0} 台在线节点可升级。` : "暂时查不到可用版本。"}
+        先验证 1 台，再每批升级最多 4 台。失败会暂停后续节点，离线节点上线后可再发起。
+      </p>
+      {job && (
+        <details className="text-xs">
+          <summary className="cursor-pointer">
+            v{job.version} · {job.paused ? "已暂停 · " : ""}
+            {Object.entries(phaseLabel).map(([phase, label]) =>
+              `${label} ${job.nodes.filter((node) => node.phase === phase).length}`).join(" · ")}
+          </summary>
+          <ul className="mt-2 max-h-40 space-y-1 overflow-auto text-muted-foreground">
+            {job.nodes.map((node) => <li key={node.id}>{node.name} · {phaseLabel[node.phase]}</li>)}
+          </ul>
+        </details>
+      )}
+      {bootstrap && (
+        <details className="text-xs text-muted-foreground">
+          <summary className="cursor-pointer">首次启用后台升级</summary>
+          <div className="mt-2 space-y-2">
+            <p>在现有节点上以 root 执行一次。沿用原有地址、token 和设置。</p>
+            <Command>{bootstrap}</Command>
+            <Button size="sm" variant="secondary" onClick={() => copy(bootstrap)}>
+              <Copy className="size-4" /> 复制启用命令
+            </Button>
+          </div>
+        </details>
+      )}
+    </div>
+  )
+}
 
 /** `v1.2.0 → v1.3.0` when something is published, the running version alone otherwise. */
 function VersionPair({ current, latest }: { current: string; latest: string }) {
@@ -122,6 +211,7 @@ export function Update({ versions, reload, nodes, site, refusal }: {
               : "查不到版本"}
           </span>
         </div>
+        <ManagedUpgrades target={versions.agent_latest} bootstrap={refusal ? "" : upgradeCommand(site, true)} />
         {/* Also where the lookup failed: the command does not depend on it, and a
             hub that fetches agents through the GitHub proxy cannot read tags. */}
         {(outdated.length > 0 || !versions.agent_latest) && (
