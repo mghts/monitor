@@ -2059,12 +2059,9 @@ pub async fn upload_theme(
 /// same `theme.tar.gz` the upload button accepts.
 const ARCHIVE: &str = "theme.tar.gz";
 
-/// How long a release lookup stands before the panel asks GitHub again, and how
-/// long a failed one does. The short retry keeps one unreachable moment from
-/// hiding an update for the rest of the day; the long one keeps a panel left
-/// open on a screen to four lookups a day, well inside the 60 per hour an
-/// unauthenticated caller is allowed.
-const RELEASES_FRESH: i64 = 6 * 3600;
+/// Share a successful lookup across recent panel reloads. Back off longer
+/// after a failed lookup, including when GitHub is rate limiting the hub.
+const RELEASES_FRESH: i64 = 60;
 const RELEASES_RETRY: i64 = 600;
 
 /// What is running here, and what is published. The agent's own version travels
@@ -2075,24 +2072,22 @@ const RELEASES_RETRY: i64 = 600;
 /// anonymous callers, to whom the running hub version is not disclosed. Nothing
 /// is fetched until an administrator opens the panel, so a hub whose panel is
 /// never opened makes no outbound request.
-pub async fn versions(_: Admin, State(app): State<Shared>) -> Json<Value> {
-    let cached = app.releases.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let latest = if fresh_enough(&cached, Utc::now().timestamp()) {
-        cached
-    } else {
-        // Both at once: one round trip of latency rather than two, and neither
-        // lookup depends on the other.
-        let (hub, agent) =
-            tokio::join!(latest_tag(&app, crate::HUB_REPO), latest_tag(&app, crate::AGENT_REPO));
-        let read = crate::Releases {
-            read_at: Utc::now().timestamp(),
-            hub: hub.unwrap_or_default(),
-            agent: agent.unwrap_or_default(),
-        };
-        *app.releases.lock().unwrap_or_else(|e| e.into_inner()) = read.clone();
-        read
+pub async fn versions(_: Admin, State(app): State<Shared>) -> impl IntoResponse {
+    let latest = {
+        // Keep the lock through the lookup so simultaneous reloads share the result.
+        let mut cached = app.releases.lock().await;
+        if !fresh_enough(&cached, Utc::now().timestamp()) {
+            let (hub, agent) =
+                tokio::join!(latest_tag(&app, crate::HUB_REPO), latest_tag(&app, crate::AGENT_REPO));
+            *cached = crate::Releases {
+                read_at: Utc::now().timestamp(),
+                hub: hub.unwrap_or_default(),
+                agent: agent.unwrap_or_default(),
+            };
+        }
+        cached.clone()
     };
-    Json(json!({
+    let body = Json(json!({
         "hub": env!("CARGO_PKG_VERSION"),
         // Empty where GitHub could not be reached, which the panel renders as no
         // update rather than as an error: a hub on a network that cannot reach
@@ -2102,12 +2097,12 @@ pub async fn versions(_: Admin, State(app): State<Shared>) -> Json<Value> {
         // Whether the navigation marks an update. It governs the mark alone: the
         // lookup runs either way, so the update page still answers when opened.
         "notice": app.db.get("update_notice").as_deref() != Some("off"),
-    }))
+    }));
+    ([(header::CACHE_CONTROL, "no-store")], body)
 }
 
 /// Whether the cached lookup still answers. One that returned nothing is held
-/// for [`RELEASES_RETRY`] instead, so a single unreachable moment does not hide
-/// an update for the rest of the day.
+/// for [`RELEASES_RETRY`] to avoid retrying GitHub on every reload during an outage.
 fn fresh_enough(cached: &crate::Releases, now: i64) -> bool {
     let holds =
         if cached.hub.is_empty() || cached.agent.is_empty() { RELEASES_RETRY } else { RELEASES_FRESH };
@@ -2662,7 +2657,7 @@ mod tests {
     /// A lookup nobody can refresh must not hide an update all day, and a panel
     /// left open on a screen must not ask GitHub on every load.
     #[test]
-    fn a_release_lookup_is_held_for_six_hours_and_a_failed_one_for_ten_minutes() {
+    fn a_release_lookup_is_held_for_one_minute_and_a_failed_one_for_ten_minutes() {
         let now = Utc::now().timestamp();
         let read = |read_at, hub: &str, agent: &str| crate::Releases {
             read_at,
@@ -2670,10 +2665,10 @@ mod tests {
             agent: agent.into(),
         };
         assert!(!fresh_enough(&crate::Releases::default(), now), "nothing has been read yet");
-        assert!(fresh_enough(&read(now - 5 * 3600, "1.2.0", "1.1.0"), now));
-        assert!(!fresh_enough(&read(now - 7 * 3600, "1.2.0", "1.1.0"), now));
-        assert!(fresh_enough(&read(now - 300, "", ""), now), "a failure is held briefly");
-        assert!(!fresh_enough(&read(now - 1200, "1.2.0", ""), now), "half an answer is a failure");
+        assert!(fresh_enough(&read(now - 59, "1.2.0", "1.1.0"), now));
+        assert!(!fresh_enough(&read(now - 60, "1.2.0", "1.1.0"), now));
+        assert!(fresh_enough(&read(now - 599, "", ""), now), "keep a failed lookup for ten minutes");
+        assert!(!fresh_enough(&read(now - 600, "1.2.0", ""), now), "half an answer is a failure");
         assert!(
             !fresh_enough(&read(now + 3600, "1.2.0", "1.1.0"), now),
             "read before the clock was set back"

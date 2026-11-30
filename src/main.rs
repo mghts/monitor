@@ -87,7 +87,7 @@ pub struct App {
     /// The latest published tags, as last read from GitHub. Filled when the panel
     /// asks rather than on a timer, so a hub nobody opens makes no outbound
     /// request; see `api::versions`.
-    pub releases: Mutex<Releases>,
+    pub releases: tokio::sync::Mutex<Releases>,
     pub(crate) upgrades: Mutex<upgrade::Controller>,
     /// GitHub sign-in callbacks refused before GitHub named an account, one kind
     /// throughout: anyone can send those, and a kind of their choosing each time
@@ -121,7 +121,7 @@ impl App {
             site,
             themes,
             notes,
-            releases: Mutex::default(),
+            releases: tokio::sync::Mutex::default(),
             upgrades: Mutex::default(),
             github_callbacks: recurring::Recurring::new("checking a GitHub sign-in callback"),
         }
