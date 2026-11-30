@@ -782,18 +782,19 @@ pub fn temp_files_beside(database: &str) -> Result<()> {
 ///
 /// Best effort: a filesystem without Unix modes still works.
 fn restrict(path: &str) {
+    #[cfg(unix)]
     for file in [path.to_owned(), format!("{path}-wal"), format!("{path}-shm")] {
         own_only(&file);
     }
+    #[cfg(windows)]
+    let _ = path;
 }
 
 /// One file, owner-only.
+#[cfg(unix)]
 fn own_only(file: &str) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600));
-    }
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600));
 }
 
 /// Opens a read-only connection to the database: [`Db`]'s reader, and the one
@@ -3531,12 +3532,15 @@ mod tests {
         let kept =
             db.create_node(&Node { name: "backed-up".into(), ..Default::default() }, "token-kept").unwrap();
         db.backup_into(&copy).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        for file in
-            [scratch.0.clone(), format!("{}-wal", scratch.0), format!("{}-shm", scratch.0), copy.clone()]
+        #[cfg(unix)]
         {
-            let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600, "{file} holds the node tokens");
+            use std::os::unix::fs::PermissionsExt;
+            for file in
+                [scratch.0.clone(), format!("{}-wal", scratch.0), format!("{}-shm", scratch.0), copy.clone()]
+            {
+                let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "{file} holds the node tokens");
+            }
         }
 
         // Everything after the copy must disappear on restore.

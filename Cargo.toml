@@ -1,6 +1,6 @@
 [package]
 name = "monitor-hub"
-version = "1.6.0"
+version = "1.7.0"
 edition = "2021"
 license = "MIT"
 description = "Lightweight server monitoring hub"
@@ -42,8 +42,17 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 # The open-file limit raised at startup, `TCP_USER_TIMEOUT` on accepted
 # connections, and the opt-out of transparent huge pages. Pure Rust on Linux,
 # so the cross-built musl binary gains no C dependency.
-rustix = { version = "1", features = ["process", "net", "thread"] }
 tz-rs = { version = "0.7.3", default-features = false, features = ["std"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process", "net", "thread"] }
+
+[target.'cfg(any(target_os = "macos", windows))'.dependencies]
+socket2 = "0.6"
+
+[target.'cfg(windows)'.dependencies]
+iana-time-zone = "0.1"
+tzdb = { version = "0.7.3", default-features = false }
 
 [dev-dependencies]
 serde_urlencoded = "0.7"

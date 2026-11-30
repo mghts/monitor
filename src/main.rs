@@ -46,7 +46,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::Router;
 use chrono::{DateTime, Months, NaiveDate, Utc};
-use tokio::signal::unix::{signal, SignalKind};
 use tower_http::compression::Predicate;
 use tracing::{info, warn};
 
@@ -444,11 +443,36 @@ struct Args {
 ///
 /// The proc read is justified because the failure is silent at both ends: a
 /// v6-only node has no route to an IPv4 address, so it simply never connects.
+#[cfg(target_os = "linux")]
 fn default_listen() -> &'static str {
     match std::fs::read_to_string("/proc/sys/net/ipv6/bindv6only") {
         Ok(flag) if flag.trim() == "0" => "[::]:28080",
         _ => "0.0.0.0:28080",
     }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn default_listen() -> &'static str {
+    "[::]:28080"
+}
+
+async fn bind_listener(address: SocketAddr, defaulted: bool) -> std::io::Result<tokio::net::TcpListener> {
+    // Windows defaults IPv6 sockets to v6-only. Set the dual-stack option
+    // before binding the implicit wildcard on both native desktop platforms.
+    #[cfg(any(target_os = "macos", windows))]
+    if defaulted && address.is_ipv6() {
+        use socket2::{Domain, Protocol, Socket, Type};
+        let socket = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
+        socket.set_only_v6(false)?;
+        #[cfg(unix)]
+        socket.set_reuse_address(true)?;
+        socket.set_nonblocking(true)?;
+        socket.bind(&address.into())?;
+        socket.listen(1024)?;
+        return tokio::net::TcpListener::from_std(socket.into());
+    }
+    let _ = defaulted;
+    tokio::net::TcpListener::bind(address).await
 }
 
 fn parse_args() -> Result<Args> {
@@ -512,6 +536,7 @@ fn parse_args() -> Result<Args> {
 /// The soft open-file limit the hub asks for. Every agent holds one descriptor,
 /// every open page another, and every request in flight a third. 65536 leaves
 /// about 65 for each of the 1000 nodes a hub is sized for.
+#[cfg(unix)]
 const NOFILE_TARGET: u64 = 65_536;
 
 /// Raises the soft open-file limit toward [`NOFILE_TARGET`], capped by the hard
@@ -520,6 +545,7 @@ const NOFILE_TARGET: u64 = 65_536;
 /// with EMFILE and the hub stops answering (measured: 846 of 1000 agents
 /// connected, `/api/me` unanswered). [`accept_failed`] logs such failures and
 /// pauses before the next accept.
+#[cfg(unix)]
 fn raise_open_files() {
     use rustix::process::{getrlimit, setrlimit, Resource};
     let mut limit = getrlimit(Resource::Nofile);
@@ -554,6 +580,7 @@ fn raise_open_files() {
 /// The heap is too small for huge pages to pay off; a refusal (a seccomp
 /// filter, a kernel before 3.15) leaves the default.
 fn main() -> Result<()> {
+    #[cfg(target_os = "linux")]
     let _ = rustix::thread::disable_transparent_huge_pages(true);
     tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(run())
 }
@@ -579,6 +606,7 @@ async fn run() -> Result<()> {
         return Ok(());
     }
     // After the two arguments that print and exit, so their output stays theirs.
+    #[cfg(unix)]
     raise_open_files();
     std::fs::create_dir_all(&args.themes)?;
     if let Err(e) = db::temp_files_beside(&args.database) {
@@ -649,7 +677,7 @@ async fn run() -> Result<()> {
     tokio::spawn(notify::deliver(app.clone(), inbox));
     tokio::spawn(notify::watch(app.clone()));
 
-    let listener = match tokio::net::TcpListener::bind(args.listen).await {
+    let listener = match bind_listener(args.listen, args.listen_defaulted).await {
         Ok(listener) => listener,
         // A host that refuses the dual-stack wildcard must still start, and on
         // such a host IPv4 is all there is to serve.
@@ -813,6 +841,7 @@ async fn serve(listener: tokio::net::TcpListener, router: Router) {
         // its response on a closed window and hold the descriptor indefinitely.
         // The kernel aborts a window that stays closed, or data that nobody
         // acknowledges, after this long.
+        #[cfg(target_os = "linux")]
         let _ = rustix::net::sockopt::set_tcp_user_timeout(&stream, STALL.as_millis() as u32);
         let service = router.clone().map_request(move |mut req: axum::http::Request<Incoming>| {
             req.extensions_mut().insert(ConnectInfo(peer));
@@ -841,6 +870,7 @@ async fn serve(listener: tokio::net::TcpListener, router: Router) {
 /// How long the peer's receive window may stay shut, or data go unacknowledged,
 /// before the kernel drops the connection. The push stream gives up on a send
 /// after 10 s of its own; this bounds the rest.
+#[cfg(target_os = "linux")]
 const STALL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// How long a stop waits for in-flight requests.
@@ -865,11 +895,17 @@ async fn shutdown() {
     // SIGTERM can always be registered; a failure here indicates a broken
     // runtime, and falling back to Ctrl-C alone would reinstate the problem
     // described above.
-    let mut term = signal(SignalKind::terminate()).expect("listen for SIGTERM");
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        _ = term.recv() => {}
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut term = signal(SignalKind::terminate()).expect("listen for SIGTERM");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
     }
+    #[cfg(windows)]
+    let _ = tokio::signal::ctrl_c().await;
     info!("shutting down");
     db::halt();
 }
@@ -1203,6 +1239,7 @@ mod tests {
     }
 
     /// The limit only moves up, so raising it here cannot disturb another test.
+    #[cfg(unix)]
     #[test]
     fn the_soft_open_file_limit_reaches_the_target_or_the_hard_one() {
         use rustix::process::{getrlimit, Resource};
@@ -1334,6 +1371,17 @@ mod tests {
         let addr: SocketAddr = default_listen().parse().expect("the default must parse");
         assert!(addr.ip().is_unspecified(), "{addr}");
         assert_eq!(addr.port(), 28_080);
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[tokio::test]
+    async fn the_default_native_socket_accepts_both_address_families() {
+        let listener = bind_listener("[::]:0".parse().unwrap(), true).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        for host in ["127.0.0.1", "::1"] {
+            let _stream = tokio::net::TcpStream::connect((host, port)).await.unwrap();
+            listener.accept().await.unwrap();
+        }
     }
 
     #[test]

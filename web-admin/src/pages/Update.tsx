@@ -9,7 +9,7 @@ import { Switch } from "@/components/ui/switch"
 
 import { Command, copy, OptionRow } from "@/components/common"
 import { api, behind, type Node, outdatedAgents } from "@/lib/api"
-import { upgradeCommand } from "@/lib/commands"
+import { agentPlatform, upgradeCommand } from "@/lib/commands"
 
 export type Versions = { hub: string; hub_latest: string; agent_latest: string; notice: boolean }
 
@@ -107,7 +107,7 @@ function ManagedUpgrades({ target, bootstrap }: { target: string; bootstrap: str
         <details className="text-xs text-muted-foreground">
           <summary className="cursor-pointer">首次启用后台升级</summary>
           <div className="mt-2 space-y-2">
-            <p>在现有节点上以 root 执行一次。沿用原有地址、token 和设置。</p>
+            <p>在 Linux 节点上以 root 执行一次。沿用原有地址、token 和设置。</p>
             <Command>{bootstrap}</Command>
             <Button size="sm" variant="secondary" onClick={() => copy(bootstrap)}>
               <Copy className="size-4" /> 复制启用命令
@@ -157,6 +157,7 @@ export function Update({ versions, reload, nodes, site, refusal }: {
   const [saving, setSaving] = useState(false)
   if (!versions) return null
   const outdated = outdatedAgents(nodes, versions.agent_latest)
+  const hasNativeUpdate = outdated.some((node) => agentPlatform(node.os) !== "linux")
   const offline = outdated.filter((n) => !n.online).length
   const upgrade = refusal ? "" : upgradeCommand(site)
   const unreachable = !versions.hub_latest && !versions.agent_latest
@@ -212,12 +213,18 @@ export function Update({ versions, reload, nodes, site, refusal }: {
           </span>
         </div>
         <ManagedUpgrades target={versions.agent_latest} bootstrap={refusal ? "" : upgradeCommand(site, true)} />
+        {hasNativeUpdate && (
+          <p className="text-xs leading-relaxed text-muted-foreground">
+            macOS 和 Windows 节点需停止 Agent，下载并校验新版二进制，替换后用原命令启动。
+            <a className="ml-1 underline" href={releaseUrl("agent", versions.agent_latest)} target="_blank" rel="noreferrer">下载新版</a>
+          </p>
+        )}
         {/* Also where the lookup failed: the command does not depend on it, and a
             hub that fetches agents through the GitHub proxy cannot read tags. */}
         {(outdated.length > 0 || !versions.agent_latest) && (
           <>
             <p className="text-xs leading-relaxed text-muted-foreground">
-              以 root 在每台机器上执行一次。不含凭证，沿用机器上已有的设置，不会新建节点。
+              在 Linux 节点上以 root 执行一次，沿用机器上已有的凭证和设置。
             </p>
             {upgrade ? (
               <>

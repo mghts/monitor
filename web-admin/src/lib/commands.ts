@@ -1,4 +1,12 @@
-import { provisioningSite } from "@/lib/api"
+import { provisioningSite } from "./api.ts"
+
+export type AgentPlatform = "linux" | "macos" | "windows"
+
+export function agentPlatform(os: string | undefined): AgentPlatform {
+  if (/^windows/i.test(os ?? "")) return "windows"
+  if (/^mac\s*os/i.test(os ?? "")) return "macos"
+  return "linux"
+}
 
 // Each command runs the hub's own install.sh and is offered only on an https
 // domain entry. `args` receives that entry, which the agent is also given as
@@ -11,7 +19,12 @@ function scriptCommand(site: string, args: (site: string) => string[]) {
 // Built here rather than fetched: the install dialog reads the token on its own,
 // so viewing an install command is a read rather than an action. Reissuing one to
 // display it would take the running agent offline.
-export function installCommand(site: string, token: string, seconds: number | undefined, iface: string | undefined) {
+export function installCommand(site: string, token: string, seconds: number | undefined, iface: string | undefined, platform: AgentPlatform = "linux") {
+  if (platform !== "linux") {
+    const server = provisioningSite(site)
+    const binary = platform === "windows" ? ".\\monitor-agent.exe" : "./monitor-agent"
+    return server && [binary, `--server ${server}`, `--token ${token}`, ...intervalArg(seconds)].join(" ")
+  }
   return scriptCommand(site, (s) => [`--server ${s}`, `--token ${token}`, ...intervalArg(seconds), ...ifaceArg(iface)])
 }
 

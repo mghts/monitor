@@ -27,7 +27,11 @@ fi
 mkdir -p target
 curl -fsSL --retry 3 -o target/theme.tar.gz "$URL"
 
-GOT=$(sha256sum target/theme.tar.gz | cut -d' ' -f1)
+if command -v sha256sum >/dev/null 2>&1; then
+  GOT=$(sha256sum target/theme.tar.gz | cut -d' ' -f1)
+else
+  GOT=$(shasum -a 256 target/theme.tar.gz | cut -d' ' -f1)
+fi
 if [ "$GOT" != "$SHA" ]; then
   echo "theme $TAG hashes to $GOT, not the $SHA that web-theme.pin names" >&2
   echo "the release asset was replaced or the pin is wrong; neither is safe to build" >&2

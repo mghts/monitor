@@ -926,9 +926,12 @@ mod tests {
             .unwrap();
         assert_eq!(theme.short, "aurora");
         assert_eq!(fs::read(base.join("aurora/dist/index.html")).unwrap(), b"v1");
-        use std::os::unix::fs::PermissionsExt;
-        let mode = fs::metadata(base.join("aurora/dist/index.html")).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o644, "the packer's mode is masked");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(base.join("aurora/dist/index.html")).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o644, "the packer's mode is masked");
+        }
 
         // The same name again: replaced wholesale, not merged.
         install(
@@ -1231,8 +1234,11 @@ mod tests {
         put("themes/inner/theme.json", manifest_json("inner").as_bytes());
         put("outside/dist/index.html", b"<html>inner</html>");
         put("outside/dist/assets/app-1.js", b"inner");
-        std::os::unix::fs::symlink(tmp.0.join("outside/escape"), base.join("escape")).unwrap();
-        std::os::unix::fs::symlink(tmp.0.join("outside/dist"), base.join("inner/dist")).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(tmp.0.join("outside/escape"), base.join("escape")).unwrap();
+            std::os::unix::fs::symlink(tmp.0.join("outside/dist"), base.join("inner/dist")).unwrap();
+        }
 
         let mut app = App::for_test(crate::db::Db::open(":memory:").unwrap());
         app.themes = base;
@@ -1311,6 +1317,7 @@ mod tests {
 
     /// A symlink in the themes directory that leads out of it is refused, and
     /// what it leads to survives.
+    #[cfg(unix)]
     #[test]
     fn removing_a_theme_stays_inside_the_themes_directory() {
         let tmp = crate::TempDir::new("remove");

@@ -13,10 +13,22 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      BIN_EXT: ${{ endsWith(matrix.target, '-windows-msvc') && '.exe' || '' }}
+      RUSTFLAGS: ${{ endsWith(matrix.target, '-windows-msvc') && '-C target-feature=+crt-static' || '' }}
     strategy:
       matrix:
-        target: [x86_64-unknown-linux-musl, aarch64-unknown-linux-musl]
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl }
+          - { os: ubuntu-latest, target: aarch64-unknown-linux-musl }
+          - { os: macos-15, target: aarch64-apple-darwin }
+          - { os: macos-15-intel, target: x86_64-apple-darwin }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+          - { os: windows-11-arm, target: aarch64-pc-windows-msvc }
     steps:
       - uses: actions/checkout@v7
 
@@ -47,15 +59,19 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      - run: cargo install --locked cross
-      - run: cross build --release --locked --target ${{ matrix.target }}
+      - if: runner.os == 'Linux'
+        run: |
+          cargo install --locked cross
+          cross build --release --locked --target ${{ matrix.target }}
+      - if: runner.os != 'Linux'
+        run: cargo build --release --locked --target ${{ matrix.target }}
 
-      - run: cp "target/${{ matrix.target }}/release/monitor-hub" "monitor-hub-${{ matrix.target }}"
+      - run: cp "target/${{ matrix.target }}/release/monitor-hub$BIN_EXT" "monitor-hub-${{ matrix.target }}$BIN_EXT"
 
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.target }}
-          path: monitor-hub-${{ matrix.target }}
+          path: monitor-hub-${{ matrix.target }}${{ env.BIN_EXT }}
 
   release:
     needs: build

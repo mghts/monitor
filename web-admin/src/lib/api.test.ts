@@ -2,6 +2,7 @@
 import assert from "node:assert/strict"
 import { badIfaceName, behind, byName, changes, configFields, configForm, configOverrides, configSections, configValues, currentIface, fits, GIB, gbOf, groupsOf, ifaceChoice, ifaceSpec, inGroup, keepOrder, loopbackOrigin, outdatedAgents, provisioningSite, provisionRefusal, shortAddress, trafficCorrection, upload, CHUNK } from "./api.ts"
 import { addMonths, bytes, clockSeconds, clockTime, hubZoneName, utcOffset, zoneOffset } from "./format.ts"
+import { agentPlatform, installCommand } from "./commands.ts"
 
 // The same results as the hub's roll-over, which uses chrono's checked_add_months.
 assert.equal(addMonths("2026-11-20", 1), "2026-12-20")
@@ -34,6 +35,17 @@ assert.deepEqual(changes({ public: true, price: 5 }, { price: 20 }), { price: 20
 assert.deepEqual(changes({ total_rx: "100", month_tx: "2" }, { total_rx: "100", month_tx: "3" }), { month_tx: "3" })
 assert.deepEqual(changes({ expires_at: "2030-01-01" as string | null }, { expires_at: null }), { expires_at: null })
 assert.equal(provisioningSite("https://monitor.example.com:8443/"), "https://monitor.example.com:8443")
+const agentSite = "https://monitor.example.com:8443"
+assert.equal(agentPlatform("Windows 11 Pro"), "windows")
+assert.equal(agentPlatform("macOS Tahoe 26.5"), "macos")
+assert.equal(agentPlatform("Ubuntu 24.04"), "linux")
+assert.equal(installCommand(agentSite, "token", 15, "eth0"),
+  `curl -fsSL ${agentSite}/install.sh | sh -s -- --server ${agentSite} --token token --interval 15 --iface eth0`)
+assert.equal(installCommand(agentSite, "token", 15, undefined, "macos"),
+  `./monitor-agent --server ${agentSite} --token token --interval 15`)
+assert.equal(installCommand(agentSite, "token", undefined, undefined, "windows"),
+  `.\\monitor-agent.exe --server ${agentSite} --token token`)
+assert.equal(installCommand("http://monitor.example.com", "token", undefined, undefined, "windows"), "")
 for (const site of ["http://monitor.example.com", "https://127.0.0.1", "https://[::1]", "https://2130706433", "https://0x7f000001", "https://localhost", "https://user@monitor.example.com", "https://monitor.example.com/path"]) {
   assert.equal(provisioningSite(site), "", site)
 }

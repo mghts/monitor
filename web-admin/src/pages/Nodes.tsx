@@ -13,7 +13,7 @@ import { Command, ConfirmDialog, copy, Segments } from "@/components/common"
 import { DragHandle, useDragOrder } from "@/components/drag"
 import { GroupFilter, nameText, NodeSearch, searchNodes, useGroupFilter } from "@/components/pickers"
 import { api, byName, groupsOf, inGroup, keepOrder, type Node, shortAddress, type Source } from "@/lib/api"
-import { uninstallCommand } from "@/lib/commands"
+import { agentPlatform, uninstallCommand } from "@/lib/commands"
 import { bytes, FOREVER, money, uptime } from "@/lib/format"
 import { useSettings } from "@/lib/settings"
 import { InstallDialog, RegisterDialog, useRegisterWindow } from "@/pages/Install"
@@ -300,7 +300,8 @@ export function Nodes({ nodes, refresh, site, refusal }: { nodes: Node[]; refres
     return () => removeEventListener("resize", thaw)
   }, [frozen])
   const col = (i: number) => frozen?.shares[i] ? { width: `${frozen.shares[i] * 100}%` } : undefined
-  const uninstall = refusal ? "" : uninstallCommand(site)
+  const nativeAgent = agentPlatform(deleting?.os) !== "linux"
+  const uninstall = refusal || nativeAgent ? "" : uninstallCommand(site)
 
   // Under a filter the rows on screen are not the order, so a handle cannot
   // move one. A press says why and offers the way out, which a disabled
@@ -522,6 +523,9 @@ export function Nodes({ nodes, refresh, site, refusal }: { nodes: Node[]; refres
         >
           {/* Deleting the node leaves the agent running on the machine, retrying
               with a token the hub no longer accepts. */}
+          {nativeAgent && (
+            <p className="text-xs text-muted-foreground">在节点机器上停止 Agent，再删除对应的二进制文件。</p>
+          )}
           {uninstall && (
             <div className="space-y-2">
               <div className="flex items-center justify-between gap-2">

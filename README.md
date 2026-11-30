@@ -16,13 +16,41 @@
 | 仓库 | 说明 |
 |---|---|
 | [monitor](https://github.com/mghts/monitor) | hub：后台、API、公开页宿主 |
-| [agent](https://github.com/mghts/agent) | Linux agent |
+| [agent](https://github.com/mghts/agent) | Linux、macOS、Windows 节点 Agent |
 | [monitor-theme-default](https://github.com/monitor-probe/monitor-theme-default) | 内置默认主题 |
 | [themes](https://github.com/monitor-probe/themes) | 主题站：收录第三方主题，提供在线预览 |
 
 ```
-agent (Linux)  ──WebSocket / JSON-RPC 2.0──▶  hub (axum + SQLite)  ──▶  后台 + 状态页
+agent  ──WebSocket / JSON-RPC 2.0──▶  hub (axum + SQLite)  ──▶  后台 + 状态页
 ```
+
+## 在 macOS 和 Windows 上安装 Hub
+
+从 [Hub Releases](https://github.com/mghts/monitor/releases) 下载 v1.7.0 或更新版本的二进制和同一版本的 `sha256sums.txt`。
+
+| 系统 | 文件 |
+|---|---|
+| macOS Apple Silicon | `monitor-hub-aarch64-apple-darwin` |
+| macOS Intel | `monitor-hub-x86_64-apple-darwin` |
+| Windows x64 | `monitor-hub-x86_64-pc-windows-msvc.exe` |
+| Windows ARM64 | `monitor-hub-aarch64-pc-windows-msvc.exe` |
+
+把文件移到当前用户的专用目录，在该目录校验 SHA-256，确认与清单中的同名条目一致，然后启动。以下以 Apple Silicon 与 Windows x64 为例。
+
+```bash
+shasum -a 256 monitor-hub-aarch64-apple-darwin
+chmod +x monitor-hub-aarch64-apple-darwin
+./monitor-hub-aarch64-apple-darwin --listen 127.0.0.1:28080 --db monitor.db
+```
+
+```powershell
+Get-FileHash .\monitor-hub-x86_64-pc-windows-msvc.exe -Algorithm SHA256
+.\monitor-hub-x86_64-pc-windows-msvc.exe --listen 127.0.0.1:28080 --db monitor.db
+```
+
+打开 `http://127.0.0.1:28080/admin`，首次启动的 `Emergency password` 在终端输出。
+按 Ctrl+C 停止。以后从同一目录启动即可沿用数据库与主题。需要接入其他机器时，配置 HTTPS 反向代理。
+Windows 和 macOS 目前采用前台启动，升级时停止 Hub、备份数据库并替换二进制。Linux 上仍可使用 systemd 安装脚本或 Docker。
 
 ## 从上游 Docker 部署迁移
 

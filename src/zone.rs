@@ -3,14 +3,16 @@
 //! billing zone, the provider's calendar, on which an allowance resets and a
 //! plan falls due.
 //!
-//! A zone is an IANA name resolved against the host's zoneinfo, which the
+//! On Unix a zone is an IANA name resolved against the host's zoneinfo, which the
 //! Docker image ships and Debian and Ubuntu install by default. Embedding the
 //! database instead measured 1.9 MB of a 6.6 MB binary, against 24 KB for
 //! reading it; and a host's tzdata updates reach the hub at its next start
 //! rather than its next release. The empty name, the default, stands for the
-//! zone the process was started in (`TZ`, else `/etc/localtime`).
+//! zone the process was started in (`TZ`, else `/etc/localtime`). Windows
+//! ships the IANA database in the binary and gets its system zone from Windows.
 
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -45,8 +47,34 @@ impl PartialEq for Zone {
 /// host's tzdata later changes takes effect at the next start.
 static LOADED: LazyLock<Mutex<HashMap<String, Arc<Named>>>> = LazyLock::new(Default::default);
 
+#[cfg(unix)]
 fn zoneinfo() -> PathBuf {
     std::env::var_os("TZDIR").map_or_else(|| PathBuf::from("/usr/share/zoneinfo"), PathBuf::from)
+}
+
+#[cfg(unix)]
+fn rules_for(name: &str) -> Option<tz::TimeZone> {
+    let directory = zoneinfo();
+    // The default macOS filesystem folds case, unlike IANA identifiers.
+    #[cfg(target_os = "macos")]
+    {
+        let mut parent = directory.clone();
+        for part in name.split('/') {
+            if !std::fs::read_dir(&parent).ok()?.flatten().any(|entry| entry.file_name() == part) {
+                return None;
+            }
+            parent.push(part);
+        }
+    }
+    tz::TimeZone::from_tz_data(&std::fs::read(directory.join(name)).ok()?).ok()
+}
+
+#[cfg(windows)]
+fn rules_for(name: &str) -> Option<tz::TimeZone> {
+    if !tzdb::TZ_NAMES.contains(&name) {
+        return None;
+    }
+    tz::TimeZone::from_tz_data(tzdb::raw_tz_by_name(name)?).ok()
 }
 
 /// An IANA name's shape: slash-separated words of letters, digits, `_`, `+`
@@ -76,7 +104,7 @@ impl Zone {
         if let Some(zone) = loaded.get(name) {
             return Some(Zone::Named(zone.clone()));
         }
-        let rules = tz::TimeZone::from_tz_data(&std::fs::read(zoneinfo().join(name)).ok()?).ok()?;
+        let rules = rules_for(name)?;
         let zone = Arc::new(Named { name: name.to_owned(), rules });
         loaded.insert(name.to_owned(), zone.clone());
         Some(Zone::Named(zone))
@@ -85,7 +113,10 @@ impl Zone {
     /// Why a name cannot be resolved where the reason is the host rather than
     /// the name: no zoneinfo at all.
     pub fn missing_database() -> bool {
-        !zoneinfo().join("UTC").exists()
+        #[cfg(unix)]
+        return !zoneinfo().join("UTC").exists();
+        #[cfg(windows)]
+        false
     }
 
     /// The hub's zone from its stored setting. A name refused on the way in
@@ -163,6 +194,7 @@ impl Zone {
     /// UTC first. Offered from here rather than the browser's list, which in
     /// Chrome holds ICU's names (Asia/Calcutta, not Asia/Kolkata), so a search
     /// for the current name finds nothing.
+    #[cfg(unix)]
     pub fn names() -> Vec<String> {
         let dir = zoneinfo();
         let table = std::fs::read_to_string(dir.join("zone1970.tab"))
@@ -183,6 +215,19 @@ impl Zone {
         names
     }
 
+    #[cfg(windows)]
+    pub fn names() -> Vec<String> {
+        let mut names: Vec<_> = tzdb::TZ_NAMES
+            .iter()
+            .copied()
+            .filter(|name| *name != "UTC" && well_formed(name))
+            .map(str::to_owned)
+            .collect();
+        names.sort_unstable();
+        names.insert(0, "UTC".into());
+        names
+    }
+
     /// The zone's name and current offset, as `Asia/Shanghai (UTC+08:00)`;
     /// the process's zone is labelled as such.
     pub fn describe(&self) -> String {
@@ -199,6 +244,7 @@ impl Zone {
     /// The IANA name of the process's zone where it can be told: `TZ`, else
     /// the zoneinfo file `/etc/localtime` links to, else `/etc/timezone`.
     /// Empty when none says, which is shown as an offset instead.
+    #[cfg(unix)]
     pub fn system_name() -> String {
         let tz = std::env::var("TZ").unwrap_or_default();
         let tz = tz.trim_start_matches(':');
@@ -210,6 +256,11 @@ impl Zone {
             .and_then(|p| p.to_str()?.rsplit_once("zoneinfo/").map(|(_, name)| name.to_owned()))
             .or_else(|| std::fs::read_to_string("/etc/timezone").ok().map(|s| s.trim().to_owned()))
             .unwrap_or_default()
+    }
+
+    #[cfg(windows)]
+    pub fn system_name() -> String {
+        iana_time_zone::get_timezone().unwrap_or_default()
     }
 }
 
@@ -249,10 +300,9 @@ mod tests {
         assert_eq!(Zone::hub(Some("Nowhere/Gone")), Zone::System);
         let names = Zone::names();
         assert_eq!(names[0], "UTC");
-        assert!(
-            names.iter().any(|n| n == "Asia/Kolkata") && !names.iter().any(|n| n == "Asia/Calcutta"),
-            "current names"
-        );
+        assert!(names.iter().any(|n| n == "Asia/Kolkata"), "current names");
+        #[cfg(unix)]
+        assert!(!names.iter().any(|n| n == "Asia/Calcutta"), "aliases are not in the host table");
         assert!(names.iter().all(|n| Zone::parse(n).is_some()), "every name offered is accepted");
         assert_eq!(utc_offset(5 * 3_600 + 45 * 60), "UTC+05:45");
         assert_eq!(utc_offset(-(3 * 3_600 + 30 * 60)), "UTC-03:30");

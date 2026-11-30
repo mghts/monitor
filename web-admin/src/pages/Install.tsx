@@ -5,12 +5,13 @@ import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Switch } from "@/components/ui/switch"
 
 import { Command, ConfirmDialog, copy, Field, OptionRow } from "@/components/common"
 import { nameText } from "@/components/pickers"
 import { api, badIfaceName, currentIface, type IfaceChoice, ifaceChoice, ifaceSpec, type Node } from "@/lib/api"
-import { installCommand, registerCommand } from "@/lib/commands"
+import { agentPlatform, installCommand, registerCommand, type AgentPlatform } from "@/lib/commands"
 import type { Settings } from "@/lib/settings"
 
 // The window lives on the hub; this reads it back and counts down, which is also
@@ -93,7 +94,7 @@ export function RegisterDialog({ site, reg, onClose }: {
         <div className="space-y-5">
           {/* One string: JSX turns a line break inside CJK text into a visible space. */}
           <p className="text-sm text-muted-foreground">
-            {"开一个一小时的注册窗口。期间这条命令在任意机器上跑一次，那台机器就会自己出现在列表里，" +
+            {"开一个一小时的注册窗口。期间这条命令在任意 Linux 机器上跑一次，那台机器就会自己出现在列表里，" +
               "名字默认是「节点 N」（N 是节点编号）。命令里没有任何一台机器的凭证，可以同时发给多台机器。"}
           </p>
           <section className="space-y-3">
@@ -247,6 +248,7 @@ export function InstallDialog({ node, site, onClose, onRotated }: {
   const [unread, setUnread] = useState("")
   const [rotating, setRotating] = useState(false)
   const [confirmRotate, setConfirmRotate] = useState(false)
+  const [platform, setPlatform] = useState<AgentPlatform>(() => agentPlatform(node.os))
   const iface = useIfaceOption(currentIface(node))
   const interval = useIntervalOption(node.interval)
 
@@ -261,7 +263,9 @@ export function InstallDialog({ node, site, onClose, onRotated }: {
     return () => { live = false }
   }, [node.id])
 
-  const command = token && iface.valid ? installCommand(site, token, interval.flag, iface.flag) : ""
+  const native = platform !== "linux"
+  const seconds = native ? interval.flag ?? interval.current ?? undefined : interval.flag
+  const command = token && (native || iface.valid) ? installCommand(site, token, seconds, iface.flag, platform) : ""
   const placeholder = token ? "网卡名有误，改正后显示命令" : unread ? `读取凭证失败：${unread}` : "正在读取凭证…"
 
   async function rotate() {
@@ -295,11 +299,29 @@ export function InstallDialog({ node, site, onClose, onRotated }: {
         <div className="space-y-5">
           <section className="space-y-3">
             <h3 className="text-sm font-medium">安装选项</h3>
+            <OptionRow title="目标系统">
+              <Select value={platform} onValueChange={(value) => setPlatform(value as AgentPlatform)}>
+                <SelectTrigger size="sm" aria-label="目标系统"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="linux">Linux</SelectItem>
+                  <SelectItem value="macos">macOS</SelectItem>
+                  <SelectItem value="windows">Windows</SelectItem>
+                </SelectContent>
+              </Select>
+            </OptionRow>
             <IntervalOption option={interval} />
-            <IfaceOption option={iface} />
+            {!native && <IfaceOption option={iface} />}
           </section>
           <section className="space-y-2 border-t pt-5">
             <h3 className="text-sm font-medium">安装命令</h3>
+            {native && (
+              <p className="text-xs leading-relaxed text-muted-foreground">
+                从 <a className="underline" href="https://github.com/mghts/agent/releases" target="_blank" rel="noreferrer">Agent Releases</a>
+                {" 下载对应架构的二进制，校验后改名为 "}
+                <code>{platform === "windows" ? "monitor-agent.exe" : "monitor-agent"}</code>
+                {platform === "windows" ? "，在该目录的 PowerShell 中运行。" : "，在该目录执行 chmod +x monitor-agent 后运行。"}
+              </p>
+            )}
             <Command className={`max-h-40 min-h-24 ${command ? "" : "text-muted-foreground"}`}>
               {command || placeholder}
             </Command>
