@@ -55,7 +55,17 @@ try {
         if ($Interval -lt 1 -or $Interval -gt 3600) { throw 'The saved interval must be between 1 and 3600.' }
     }
 
-    $response = Invoke-WebRequest -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 120 -Uri "$Server/agent/$target"
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        try {
+            $response = Invoke-WebRequest -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 120 -Uri "$Server/agent/$target"
+            break
+        } catch {
+            $httpResponse = $_.Exception.PSObject.Properties['Response']
+            $status = if ($httpResponse -and $httpResponse.Value) { [int]$httpResponse.Value.StatusCode } else { 0 }
+            if ($attempt -eq 3 -or ($status -ge 400 -and $status -lt 500 -and $status -notin 408, 429)) { throw }
+            Start-Sleep -Seconds $attempt
+        }
+    }
     $expected = [string](@($response.Headers['X-Checksum-Sha256'])[0])
     if ($expected -notmatch '\A[0-9a-f]{64}\z') { throw 'The Hub did not return a SHA-256 checksum.' }
     $file = [IO.File]::Create($candidate)
