@@ -173,8 +173,8 @@ fn forwarded_proto(headers: &HeaderMap) -> Option<&str> {
 /// Where the agent binaries are published, and where this hub is published. Not
 /// settings: redirecting either implies a fork, which rebuilds these lines
 /// anyway.
-pub const AGENT_REPO: &str = "monitor-probe/agent";
-pub const HUB_REPO: &str = "monitor-probe/monitor";
+pub const AGENT_REPO: &str = "mghts/agent";
+pub const HUB_REPO: &str = "mghts/monitor";
 
 /// The one-line installer pasted onto a new VPS.
 async fn install_script() -> Response {
@@ -293,8 +293,8 @@ impl<S: futures_core::Stream + Unpin> futures_core::Stream for Metered<S> {
 /// The key the agent's release job signs each binary with (ed25519, the raw 32
 /// bytes). Rotating it takes a hub release.
 const AGENT_SIGNING_KEY: [u8; 32] = [
-    0x9a, 0x7c, 0x5e, 0x29, 0xf8, 0x79, 0x5a, 0x0a, 0x72, 0x12, 0x3e, 0xe1, 0xf0, 0x6a, 0x93, 0x41, 0xf2,
-    0x95, 0x34, 0xdb, 0xc2, 0x85, 0xb9, 0xab, 0xbe, 0xe6, 0xa0, 0x06, 0xdc, 0x65, 0xee, 0xef,
+    0x13, 0xeb, 0x56, 0xb2, 0xfd, 0xe9, 0xb4, 0xc1, 0xd0, 0x04, 0x7e, 0x63, 0x1d, 0xd4, 0xd1, 0xf7, 0x85,
+    0x23, 0xd5, 0xe5, 0x27, 0x2e, 0x78, 0x80, 0xfc, 0xd3, 0x9e, 0xce, 0xd5, 0x1d, 0x05, 0x18,
 ];
 
 /// Far above the 1.8 MB an agent weighs; bounds what a proxy can make the hub
@@ -1587,7 +1587,7 @@ mod tests {
     fn a_github_proxy_prefixes_the_release_url_and_an_empty_one_does_not() {
         let app = app("");
         let direct = release_url(&app, "x86_64");
-        assert!(direct.starts_with("https://github.com/monitor-probe/agent/releases/"), "{direct}");
+        assert!(direct.starts_with("https://github.com/mghts/agent/releases/"), "{direct}");
 
         for set in ["https://ghfast.top", "https://ghfast.top/", "  https://ghfast.top/  "] {
             app.db.set("github_proxy", set).unwrap();

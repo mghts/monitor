@@ -88,11 +88,11 @@ jobs:
           cp install-hub.sh bin/
           (cd bin && sha256sum monitor-hub-* install-hub.sh > sha256sums.txt)
           gh release create "$GITHUB_REF_NAME" bin/monitor-hub-* bin/install-hub.sh bin/sha256sums.txt \
-            --generate-notes --repo "$GITHUB_REPOSITORY"
+            --draft --generate-notes --repo "$GITHUB_REPOSITORY"
         env:
           GH_TOKEN: ${{ github.token }}
 
-      # The image carries the binary this release already published, so the two
+      # The image carries the binary attached to the draft release, so the two
       # cannot disagree on what a given tag contains. docker and buildx ship on
       # the runner, for the same reason gh does above.
       #
@@ -118,7 +118,9 @@ jobs:
           fi
           # The default builder cannot produce two platforms in one manifest.
           docker buildx create --use --driver docker-container
-          docker buildx build --platform linux/amd64,linux/arm64 --push $TAGS .
+          docker buildx build --platform linux/amd64,linux/arm64 \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --push $TAGS .
         env:
           GH_TOKEN: ${{ github.token }}
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
