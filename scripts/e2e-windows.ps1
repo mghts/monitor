@@ -38,14 +38,16 @@ try {
     }
     $password = [regex]::Match((Get-Content -LiteralPath $hubLog -Raw), 'Emergency password: (\w+)').Groups[1].Value
     if (-not $password) { throw 'Hub printed no emergency password.' }
-    $login = Invoke-WebRequest -UseBasicParsing -Uri "$url/api/auth/login" -Method Post -ContentType 'application/json' `
-        -Body (@{ password = $password } | ConvertTo-Json -Compress)
-    $cookie = ([string]@($login.Headers['Set-Cookie'])[0]).Split(';')[0]
-    $headers = @{ Cookie = $cookie; Origin = 'https://hub.example.com'; 'Sec-Fetch-Site' = 'same-origin' }
-    $null = Invoke-RestMethod -UseBasicParsing -Uri "$url/api/nodes" -Method Post -Headers $headers `
+    $null = Invoke-WebRequest -UseBasicParsing -Uri "$url/api/auth/login" -Method Post -ContentType 'application/json' `
+        -SessionVariable adminSession -Body (@{ password = $password } | ConvertTo-Json -Compress)
+    if (-not $adminSession.Cookies.GetCookies([uri]$url)['monitor_session']) {
+        throw 'The login response did not give PowerShell a session cookie.'
+    }
+    $headers = @{ Origin = 'https://hub.example.com'; 'Sec-Fetch-Site' = 'same-origin' }
+    $null = Invoke-RestMethod -UseBasicParsing -Uri "$url/api/nodes" -Method Post -Headers $headers -WebSession $adminSession `
         -ContentType 'application/json' -Body '{"name":"Windows installer test"}'
-    $nodeId = (Invoke-RestMethod -UseBasicParsing -Uri "$url/api/nodes" -Headers $headers).nodes[0].id
-    $token = (Invoke-RestMethod -UseBasicParsing -Uri "$url/api/nodes/$nodeId/token" -Headers $headers).token
+    $nodeId = (Invoke-RestMethod -UseBasicParsing -Uri "$url/api/nodes" -WebSession $adminSession).nodes[0].id
+    $token = (Invoke-RestMethod -UseBasicParsing -Uri "$url/api/nodes/$nodeId/token" -WebSession $adminSession).token
     if (-not $token) { throw 'The new node has no token.' }
 
     $installer = [ScriptBlock]::Create((Invoke-WebRequest -UseBasicParsing -Uri "$url/install.ps1").Content)
