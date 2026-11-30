@@ -1,25 +1,32 @@
 #!/bin/sh
-# Installs monitor-agent for the current macOS login.
+# Installs or upgrades monitor-agent for the current macOS login.
 set -eu
 umask 077
 
 die() { printf '%s\n' "$*" >&2; exit 1; }
 
-server='' token='' interval=''
+validate_config() {
+	case "$download_server" in *[[:space:]]*) die "invalid hub address" ;; esac
+	printf '%s\n' "$download_server" | LC_ALL=C grep -Eq '^https://[A-Za-z0-9.-]+(:[0-9]+)?$|^http://(127\.0\.0\.1|\[::1\]|localhost)(:[0-9]+)?$' ||
+		die "use an HTTPS hub address (HTTP is allowed only on loopback)"
+	case "$token" in "" | *[!a-zA-Z0-9_-]*) die "give the node token from the Hub panel" ;; esac
+}
+
+server='' token='' interval='' upgrade=0
 while [ "$#" -gt 0 ]; do
-	[ "$#" -ge 2 ] || die "missing value for $1"
+	case "$1" in
+		--server | --token | --interval) [ "$#" -ge 2 ] || die "missing value for $1" ;;
+	esac
 	case "$1" in
 		--server) server=${2%/} ;;
 		--token) token=$2 ;;
 		--interval) interval=$2 ;;
+		--upgrade) upgrade=1; shift; continue ;;
 		*) die "unknown option: $1" ;;
 	esac
 	shift 2
 done
-case "$server" in *[[:space:]]*) die "invalid hub address" ;; esac
-printf '%s\n' "$server" | LC_ALL=C grep -Eq '^https://[A-Za-z0-9.-]+(:[0-9]+)?$|^http://(127\.0\.0\.1|\[::1\]|localhost)(:[0-9]+)?$' ||
-	die "use an HTTPS hub address (HTTP is allowed only on loopback)"
-case "$token" in "" | *[!a-zA-Z0-9_-]*) die "give the node token from the Hub panel" ;; esac
+[ "$upgrade" -eq 0 ] || [ -z "$token" ] || die "--upgrade reuses the installed token; omit --token"
 [ "$(uname -s)" = Darwin ] || die "this installer is for macOS"
 uid=$(id -u)
 [ "$uid" -ne 0 ] || die "run this in Terminal as the logged-in user, without sudo"
@@ -38,7 +45,13 @@ agents="$HOME/Library/LaunchAgents"
 bin="$root/monitor-agent"
 plist="$agents/$label.plist"
 lock="$root/install.lock"
-mkdir -p "$root" "$agents"
+download_server=$server
+if [ "$upgrade" -eq 1 ]; then
+	[ -d "$root" ] || die "no Agent is installed for this user; use the macOS command from the Hub panel"
+else
+	validate_config
+	mkdir -p "$root" "$agents"
+fi
 shlock -f "$lock" -p "$$" || die "another Agent installation is in progress"
 candidate='' headers='' definition=''
 had_bin=0 had_plist=0 was_running=0 activating=0
@@ -68,18 +81,33 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
-if [ -z "$interval" ] && [ -f "$plist" ]; then
-	interval=$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:2' "$plist" 2>/dev/null || true)
+read_plist() { /usr/libexec/PlistBuddy -c "Print $1" "$plist" 2>/dev/null; }
+if [ "$upgrade" -eq 1 ]; then
+	[ -f "$bin" ] && [ -f "$plist" ] ||
+		die "no Agent is installed for this user; use the macOS command from the Hub panel"
+	[ "$(read_plist :ProgramArguments:0 || true)" = "$bin" ] ||
+		die "the installed LaunchAgent does not reference $bin"
+	if [ -z "$download_server" ]; then
+		download_server=$(read_plist :EnvironmentVariables:MONITOR_SERVER) || die "the installed LaunchAgent has no Hub address"
+	fi
+	token=$(read_plist :EnvironmentVariables:MONITOR_TOKEN) || die "the installed LaunchAgent has no node token"
+	validate_config
+else
+	if [ -z "$interval" ] && [ -f "$plist" ]; then
+		interval=$(read_plist :ProgramArguments:2 || true)
+	fi
+	interval=${interval:-1}
 fi
-interval=${interval:-1}
-case "$interval" in *[!0-9]*) die "--interval must be between 1 and 3600" ;; esac
-[ "$interval" -ge 1 ] && [ "$interval" -le 3600 ] || die "--interval must be between 1 and 3600"
+if [ -n "$interval" ]; then
+	case "$interval" in *[!0-9]*) die "--interval must be between 1 and 3600" ;; esac
+	[ "$interval" -ge 1 ] && [ "$interval" -le 3600 ] || die "--interval must be between 1 and 3600"
+fi
 
 candidate=$(mktemp "$root/.agent.XXXXXX")
 headers=$(mktemp "$root/.headers.XXXXXX")
 curl -fsS --retry 2 --connect-timeout 10 --max-time 120 --proto '=http,https' \
-	-D "$headers" -o "$candidate" "$server/agent/$target" ||
-	die "could not download the Agent from $server"
+	-D "$headers" -o "$candidate" "$download_server/agent/$target" ||
+	die "could not download the Agent from $download_server"
 expected=$(awk 'tolower($1) == "x-checksum-sha256:" { sub(/\r$/, "", $2); print tolower($2) }' "$headers")
 actual=$(shasum -a 256 "$candidate" | awk '{print $1}')
 [ "${#expected}" -eq 64 ] && [ "$actual" = "$expected" ] || die "the Agent download failed its SHA-256 check"
@@ -88,7 +116,18 @@ version=$("$candidate" --version) || die "the downloaded Agent cannot run on thi
 
 xml() { printf '%s' "$1" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g'; }
 definition=$(mktemp "$agents/.monitor-agent.XXXXXX")
-cat >"$definition" <<EOF
+if [ "$upgrade" -eq 1 ]; then
+	cat "$plist" >"$definition"
+	if [ -n "$server" ]; then
+		/usr/libexec/PlistBuddy -c "Set :EnvironmentVariables:MONITOR_SERVER $server" "$definition"
+	fi
+	if [ -n "$interval" ]; then
+		[ "$(read_plist :ProgramArguments:1 || true)" = --interval ] ||
+			die "the installed LaunchAgent has no reporting interval to replace"
+		/usr/libexec/PlistBuddy -c "Set :ProgramArguments:2 $interval" "$definition"
+	fi
+else
+	cat >"$definition" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -107,6 +146,7 @@ cat >"$definition" <<EOF
   <key>StandardErrorPath</key><string>$(xml "$root/agent.log")</string>
 </dict></plist>
 EOF
+fi
 plutil -lint "$definition" >/dev/null
 
 if [ -f "$bin" ]; then

@@ -156,7 +156,7 @@ export function Update({ versions, reload, nodes, site, refusal }: {
   const [saving, setSaving] = useState(false)
   if (!versions) return null
   const outdated = outdatedAgents(nodes, versions.agent_latest)
-  const hasNativeUpdate = outdated.some((node) => agentPlatform(node.os) !== "linux")
+  const hasWindowsUpdate = outdated.some((node) => agentPlatform(node.os) === "windows")
   const offline = outdated.filter((n) => !n.online).length
   const upgrade = refusal ? "" : upgradeCommand(site)
   const unreachable = !versions.hub_latest && !versions.agent_latest
@@ -212,9 +212,9 @@ export function Update({ versions, reload, nodes, site, refusal }: {
           </span>
         </div>
         <ManagedUpgrades target={versions.agent_latest} bootstrap={refusal ? "" : upgradeCommand(site, true)} />
-        {hasNativeUpdate && (
+        {hasWindowsUpdate && (
           <p className="text-xs leading-relaxed text-muted-foreground">
-            macOS 和 Windows 节点可重新运行「节点」页的安装命令升级。
+            Windows 节点可重新运行「节点」页的安装命令升级。
           </p>
         )}
         {/* Also where the lookup failed: the command does not depend on it, and a
@@ -222,7 +222,7 @@ export function Update({ versions, reload, nodes, site, refusal }: {
         {(outdated.length > 0 || !versions.agent_latest) && (
           <>
             <p className="text-xs leading-relaxed text-muted-foreground">
-              在 Linux 节点上以 root 执行一次，沿用机器上已有的凭证和设置。
+              Linux 节点以 root 执行，macOS 节点在安装 Agent 的用户登录后打开终端执行，无需 sudo。升级沿用已有的凭证和设置。
             </p>
             {upgrade ? (
               <>

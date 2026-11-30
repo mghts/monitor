@@ -63,8 +63,8 @@ export function uninstallCommand(site: string) {
   return scriptCommand(site, () => ["--uninstall"])
 }
 
-// Also the same for every node: install.sh reads the token and the hub address
-// from the machine's own env file.
+// The installer reuses the saved Hub address and token on Linux and macOS.
+// Managed upgrades use the Linux service installer.
 export function upgradeCommand(site: string, managed = false) {
   return scriptCommand(site, () => managed ? ["--upgrade", "--manage-upgrades"] : ["--upgrade"])
 }

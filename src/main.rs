@@ -179,9 +179,17 @@ fn forwarded_proto(headers: &HeaderMap) -> Option<&str> {
 pub const AGENT_REPO: &str = "mghts/agent";
 pub const HUB_REPO: &str = "mghts/monitor";
 
-/// The one-line installer pasted onto a new VPS.
+/// A piped script has no download URL. Embed both installers so macOS can
+/// dispatch locally and upgrade from the Hub address in its LaunchAgent plist.
 async fn install_script() -> Response {
-    ([(header::CONTENT_TYPE, "text/x-shellscript")], include_str!("../install.sh")).into_response()
+    const SCRIPT: &str = concat!(
+        "#!/bin/sh\nif [ \"$(uname -s)\" = Darwin ]; then\n",
+        include_str!("../install-macos.sh"),
+        "\nelse\n",
+        include_str!("../install.sh"),
+        "\nfi\n",
+    );
+    ([(header::CONTENT_TYPE, "text/x-shellscript")], SCRIPT).into_response()
 }
 
 async fn install_macos() -> Response {
@@ -1364,6 +1372,11 @@ mod tests {
         script.headers_mut().insert(header::ACCEPT_ENCODING, header::HeaderValue::from_static("gzip"));
         let script = routes.clone().oneshot(script).await.unwrap();
         assert_eq!(script.headers().get(header::CONTENT_ENCODING).map(|v| v.as_bytes()), Some(&b"gzip"[..]));
+        let (status, script) = send("GET", "/install.sh", 0, "none").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(script.starts_with("#!/bin/sh\nif [ \"$(uname -s)\" = Darwin ]; then\n"));
+        assert!(script.contains(include_str!("../install-macos.sh")));
+        assert!(script.contains(include_str!("../install.sh")));
         for (path, service) in
             [("/install-macos.sh", "launchctl bootstrap"), ("/install.ps1", "Register-ScheduledTask")]
         {
