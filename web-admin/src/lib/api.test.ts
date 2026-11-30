@@ -42,9 +42,10 @@ assert.equal(agentPlatform("Ubuntu 24.04"), "linux")
 assert.equal(installCommand(agentSite, "token", 15, "eth0"),
   `curl -fsSL ${agentSite}/install.sh | sh -s -- --server ${agentSite} --token token --interval 15 --iface eth0`)
 assert.equal(installCommand(agentSite, "token", 15, undefined, "macos"),
-  `./monitor-agent --server ${agentSite} --token token --interval 15`)
+  `curl -fsSL --proto '=https' --proto-redir '=https' ${agentSite}/install-macos.sh | /bin/sh -s -- --server ${agentSite} --token 'token' --interval 15`)
 assert.equal(installCommand(agentSite, "token", undefined, undefined, "windows"),
-  `.\\monitor-agent.exe --server ${agentSite} --token token`)
+  `& ([ScriptBlock]::Create((Invoke-WebRequest -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 30 -ErrorAction Stop -Uri '${agentSite}/install.ps1').Content)) -Server '${agentSite}' -Token 'token'`)
+assert.match(installCommand(agentSite, "token", 15, undefined, "windows"), / -Interval 15$/)
 assert.equal(installCommand("http://monitor.example.com", "token", undefined, undefined, "windows"), "")
 for (const site of ["http://monitor.example.com", "https://127.0.0.1", "https://[::1]", "https://2130706433", "https://0x7f000001", "https://localhost", "https://user@monitor.example.com", "https://monitor.example.com/path"]) {
   assert.equal(provisioningSite(site), "", site)

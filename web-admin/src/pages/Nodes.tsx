@@ -524,7 +524,11 @@ export function Nodes({ nodes, refresh, site, refusal }: { nodes: Node[]; refres
           {/* Deleting the node leaves the agent running on the machine, retrying
               with a token the hub no longer accepts. */}
           {nativeAgent && (
-            <p className="text-xs text-muted-foreground">在节点机器上停止 Agent，再删除对应的二进制文件。</p>
+            <p className="text-xs text-muted-foreground">
+              {agentPlatform(deleting.os) === "windows"
+                ? "在节点的任务计划程序中停止并移除 Monitor Agent 任务，再移除 Agent 文件。"
+                : "在节点上卸载 Monitor Agent 的 LaunchAgent，再移除 Agent 文件。"}
+            </p>
           )}
           {uninstall && (
             <div className="space-y-2">

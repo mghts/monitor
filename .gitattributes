@@ -1,3 +1,4 @@
 *.sh text eol=lf
+*.ps1 text eol=lf
 Cargo.toml text eol=lf
 web-theme.pin text eol=lf

@@ -316,10 +316,8 @@ export function InstallDialog({ node, site, onClose, onRotated }: {
             <h3 className="text-sm font-medium">安装命令</h3>
             {native && (
               <p className="text-xs leading-relaxed text-muted-foreground">
-                从 <a className="underline" href="https://github.com/mghts/agent/releases" target="_blank" rel="noreferrer">Agent Releases</a>
-                {" 下载对应架构的二进制，校验后改名为 "}
-                <code>{platform === "windows" ? "monitor-agent.exe" : "monitor-agent"}</code>
-                {platform === "windows" ? "，在该目录的 PowerShell 中运行。" : "，在该目录执行 chmod +x monitor-agent 后运行。"}
+                {platform === "windows" ? "在节点的 PowerShell 中粘贴执行。" : "在节点的终端中粘贴执行，无需 sudo。"}
+                Agent 会自动下载安装，并在当前用户登录时后台启动。
               </p>
             )}
             <Command className={`max-h-40 min-h-24 ${command ? "" : "text-muted-foreground"}`}>

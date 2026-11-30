@@ -28,6 +28,7 @@ mod agent_ws;
 mod api;
 mod auth;
 mod db;
+mod desktop_agent;
 mod frontend;
 mod notify;
 mod recurring;
@@ -181,6 +182,14 @@ pub const HUB_REPO: &str = "mghts/monitor";
 /// The one-line installer pasted onto a new VPS.
 async fn install_script() -> Response {
     ([(header::CONTENT_TYPE, "text/x-shellscript")], include_str!("../install.sh")).into_response()
+}
+
+async fn install_macos() -> Response {
+    ([(header::CONTENT_TYPE, "text/x-shellscript")], include_str!("../install-macos.sh")).into_response()
+}
+
+async fn install_windows() -> Response {
+    ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], include_str!("../install.ps1")).into_response()
 }
 
 /// Where the hub fetches an agent release, behind the panel's GitHub proxy when
@@ -380,17 +389,41 @@ impl futures_core::Stream for Once {
 /// cannot produce a signature that verifies. The key is the hub's, not the
 /// release's, so an agent release needs no hub release.
 async fn agent_binary(State(app): State<Shared>, Path(arch): Path<String>) -> Response {
-    if !matches!(arch.as_str(), "x86_64" | "aarch64") {
+    let desktop = desktop_agent::asset(&arch);
+    if desktop.is_none() && !matches!(arch.as_str(), "x86_64" | "aarch64") {
         return api::answer(StatusCode::NOT_FOUND, "unknown architecture");
     }
     let asked = tokio::time::Instant::now();
     let Ok(Ok(permit)) = tokio::time::timeout(RELAY_WAIT, RELAY_GATE.acquire()).await else {
         return api::answer(StatusCode::SERVICE_UNAVAILABLE, "too many downloads in flight, try again");
     };
-    let url = release_url(&app, &arch);
+    let url = match &desktop {
+        Some(asset) => proxied(
+            &app,
+            format!("https://github.com/{AGENT_REPO}/releases/latest/download/{}", asset.filename),
+        ),
+        None => release_url(&app, &arch),
+    };
     let sig = format!("{url}.sig");
     // English, as `install.sh` prints it after its own English line.
     let fetched = async {
+        if let Some(asset) = desktop {
+            let binary = fetch_asset(&app, &url, "agent binary", MAX_AGENT_BINARY).await?;
+            let verified = asset
+                .verified_hash(&binary, async {
+                    fetch_asset(&app, &sig, "agent signature", 64)
+                        .await
+                        .is_ok_and(|signature| signed(&AGENT_SIGNING_KEY, &binary, &signature))
+                })
+                .await;
+            return match verified {
+                Some(hash) => Ok((binary, Some(hash))),
+                None => {
+                    warn!("{url} failed desktop agent verification; not relayed");
+                    Err("the desktop agent failed its signature or checksum check".to_owned())
+                }
+            };
+        }
         let (binary, signature) = tokio::try_join!(
             fetch_asset(&app, &url, "agent binary", MAX_AGENT_BINARY),
             fetch_asset(&app, &sig, "agent signature", 64),
@@ -401,7 +434,7 @@ async fn agent_binary(State(app): State<Shared>, Path(arch): Path<String>) -> Re
                 "the agent binary failed its signature check, so the hub refused to relay it".to_owned()
             );
         }
-        Ok(binary)
+        Ok((binary, None))
     };
     let budget = RELAY_HEAD.saturating_sub(asked.elapsed());
     let Ok(fetched) = tokio::time::timeout(budget, fetched).await else {
@@ -412,11 +445,16 @@ async fn agent_binary(State(app): State<Shared>, Path(arch): Path<String>) -> Re
         );
     };
     match fetched {
-        Ok(binary) => (
-            [(header::CONTENT_TYPE, "application/octet-stream")],
-            axum::body::Body::from_stream(metered(Once(Some(binary.into())), permit)),
-        )
-            .into_response(),
+        Ok((binary, hash)) => {
+            let mut headers = HeaderMap::new();
+            headers
+                .insert(header::CONTENT_TYPE, "application/octet-stream".parse().expect("static MIME type"));
+            if let Some(hash) = hash {
+                headers.insert("x-checksum-sha256", hash.parse().expect("SHA-256 is ASCII hex"));
+            }
+            (headers, axum::body::Body::from_stream(metered(Once(Some(binary.into())), permit)))
+                .into_response()
+        }
         Err(refusal) => api::answer(StatusCode::BAD_GATEWAY, refusal),
     }
 }
@@ -795,6 +833,8 @@ fn router(app: Shared) -> Router {
                 .route("/api/agent/upgrade", get(upgrade::poll).post(upgrade::failed))
                 .route("/api/agent/upgrade/{arch}/{id}", get(upgrade::download))
                 .route("/install.sh", get(install_script))
+                .route("/install-macos.sh", get(install_macos))
+                .route("/install.ps1", get(install_windows))
                 .route("/agent/{arch}", get(agent_binary))
                 .layer(tower_http::limit::RequestBodyLimitLayer::new(64 * 1024))
                 .with_state(app.clone()),
@@ -1324,6 +1364,14 @@ mod tests {
         script.headers_mut().insert(header::ACCEPT_ENCODING, header::HeaderValue::from_static("gzip"));
         let script = routes.clone().oneshot(script).await.unwrap();
         assert_eq!(script.headers().get(header::CONTENT_ENCODING).map(|v| v.as_bytes()), Some(&b"gzip"[..]));
+        for (path, service) in
+            [("/install-macos.sh", "launchctl bootstrap"), ("/install.ps1", "Register-ScheduledTask")]
+        {
+            let (status, body) = send("GET", path, 0, "none").await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(body.contains(service));
+        }
+        assert_eq!(send("GET", "/agent/unsupported", 0, "none").await.0, StatusCode::NOT_FOUND);
     }
 
     fn app(site: &str) -> App {

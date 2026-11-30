@@ -22,8 +22,17 @@ function scriptCommand(site: string, args: (site: string) => string[]) {
 export function installCommand(site: string, token: string, seconds: number | undefined, iface: string | undefined, platform: AgentPlatform = "linux") {
   if (platform !== "linux") {
     const server = provisioningSite(site)
-    const binary = platform === "windows" ? ".\\monitor-agent.exe" : "./monitor-agent"
-    return server && [binary, `--server ${server}`, `--token ${token}`, ...intervalArg(seconds)].join(" ")
+    if (!server) return ""
+    if (platform === "windows") {
+      return `& ([ScriptBlock]::Create((Invoke-WebRequest -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 30 -ErrorAction Stop -Uri '${server}/install.ps1').Content)) -Server '${server}' -Token '${token.replaceAll("'", "''")}'` +
+        (seconds === undefined ? "" : ` -Interval ${seconds}`)
+    }
+    return [
+      `curl -fsSL --proto '=https' --proto-redir '=https' ${server}/install-macos.sh | /bin/sh -s --`,
+      `--server ${server}`,
+      `--token '${token.replaceAll("'", "'\\''")}'`,
+      ...intervalArg(seconds),
+    ].join(" ")
   }
   return scriptCommand(site, (s) => [`--server ${s}`, `--token ${token}`, ...intervalArg(seconds), ...ifaceArg(iface)])
 }

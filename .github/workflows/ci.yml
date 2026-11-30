@@ -48,7 +48,7 @@ jobs:
       # Both installers run as root on the user's machine. Notes below warning
       # level are all SC2015 on `[ a ] && [ b ] || die`, which is meant to die
       # when either test fails.
-      - run: shellcheck -S warning install.sh install-hub.sh scripts/*.sh
+      - run: shellcheck -S warning install.sh install-macos.sh install-hub.sh scripts/*.sh
 
       # This commit's hub against the latest released agent: the field contract
       # between the two repositories, and what the public view withholds.
@@ -74,6 +74,14 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: ./scripts/theme.sh
+      - if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $parseErrors = $null
+          $null = [System.Management.Automation.Language.Parser]::ParseFile(
+            (Join-Path $PWD 'install.ps1'), [ref]$null, [ref]$parseErrors
+          )
+          if ($parseErrors.Count -gt 0) { throw ($parseErrors | Out-String) }
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -87,3 +95,9 @@ jobs:
           targets: ${{ matrix.target }}
       - run: cargo clippy --locked --target ${{ matrix.target }} --all-targets -- -D warnings
       - run: cargo test --locked --target ${{ matrix.target }}
+      - if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          cargo build --locked --target ${{ matrix.target }}
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & ./scripts/e2e-windows.ps1 -Hub target/${{ matrix.target }}/debug/monitor-hub.exe

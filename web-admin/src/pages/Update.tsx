@@ -214,8 +214,7 @@ export function Update({ versions, reload, nodes, site, refusal }: {
         <ManagedUpgrades target={versions.agent_latest} bootstrap={refusal ? "" : upgradeCommand(site, true)} />
         {hasNativeUpdate && (
           <p className="text-xs leading-relaxed text-muted-foreground">
-            macOS 和 Windows 节点需停止 Agent，下载并校验新版二进制，替换后用原命令启动。
-            <a className="ml-1 underline" href={releaseUrl("agent", versions.agent_latest)} target="_blank" rel="noreferrer">下载新版</a>
+            macOS 和 Windows 节点可重新运行「节点」页的安装命令升级。
           </p>
         )}
         {/* Also where the lookup failed: the command does not depend on it, and a
