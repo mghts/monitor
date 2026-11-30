@@ -66,8 +66,11 @@ try {
     if ($saved.Interval -ne 2) { throw 'Reinstall changed the reporting interval.' }
     Write-Output 'Windows installer: scheduled task started, reported metrics and restarted with the saved interval.'
 } catch {
+    $currentTask = Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue
     $info = Get-ScheduledTaskInfo -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue
-    if ($info) { Write-Output "Task last result: $($info.LastTaskResult)" }
+    if ($info) { Write-Output "Task state: $($currentTask.State); last result: $($info.LastTaskResult)" }
+    $processIds = @(Agent-Processes | Select-Object -ExpandProperty ProcessId)
+    Write-Output "Previous Agent process: $previous; running Agent processes: $($processIds -join ', ')"
     $agentLog = Join-Path $agentRoot 'agent.log'
     if (Test-Path -LiteralPath $agentLog) { Get-Content -LiteralPath $agentLog -Tail 25 }
     throw

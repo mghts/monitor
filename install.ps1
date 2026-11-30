@@ -90,6 +90,7 @@ exit $LASTEXITCODE
     $task = Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue
     $activeStates = @('Queued', 'Running')
     $wasActive = $null -ne $task -and $task.State -in $activeStates
+    $restartPrevious = $wasActive
     $binaryChanged = $false
     $configChanged = $false
     $createdTask = $false
@@ -101,6 +102,19 @@ exit $LASTEXITCODE
                 Start-Sleep -Milliseconds 250
             }
             if ($attempt -eq 40) { throw 'The previous Agent task did not stop.' }
+        }
+        # Stopping the PowerShell task can leave its native child running.
+        # Only stop processes from this user's exact managed executable path.
+        if ($hadBinary) {
+            $previousAgents = Get-CimInstance Win32_Process -Filter "Name='monitor-agent.exe'" |
+                Where-Object { $_.ExecutablePath -eq $binary }
+            foreach ($process in $previousAgents) {
+                $agent = Get-Process -Id $process.ProcessId -ErrorAction SilentlyContinue
+                if (-not $agent) { continue }
+                $restartPrevious = $null -ne $task
+                Stop-Process -InputObject $agent
+                if (-not $agent.WaitForExit(10000)) { throw 'The previous Agent process did not stop.' }
+            }
         }
         Install-File $candidate $binary $hadBinary
         $binaryChanged = $true
@@ -122,7 +136,7 @@ exit $LASTEXITCODE
         if ($createdTask) { Unregister-ScheduledTask -TaskName $taskName -TaskPath '\' -Confirm:$false }
         if ($configChanged) { Restore-File $config $hadConfig }
         if ($binaryChanged) { Restore-File $binary $hadBinary }
-        if ($wasActive) { Start-ScheduledTask -TaskName $taskName -TaskPath '\' }
+        if ($restartPrevious) { Start-ScheduledTask -TaskName $taskName -TaskPath '\' }
         throw
     }
     Write-Output "monitor-agent $version installed for the current user"
