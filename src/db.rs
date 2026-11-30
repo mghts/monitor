@@ -3589,21 +3589,21 @@ mod tests {
     fn restore_refuses_anything_that_is_not_a_backup_of_this_hub() {
         let scratch = Scratch::new();
         let db = Db::open(&scratch.0).unwrap();
-        let bad = format!("{}.copy", scratch.0);
         // Each refusal carries a message the panel shows, never a bare 500.
-        let refused = |why: &str| {
-            let e = db.check_backup(&bad).unwrap_err();
+        let refused = |path: &str, why: &str| {
+            let e = db.check_backup(path).unwrap_err();
             assert!(e.downcast_ref::<crate::Shown>().is_some(), "{why}: {e:#}");
             e.to_string()
         };
 
-        std::fs::write(&bad, b"this is not a database at all").unwrap();
-        refused("not SQLite");
+        let text = format!("{}.text", scratch.0);
+        std::fs::write(&text, b"this is not a database at all").unwrap();
+        refused(&text, "not SQLite");
 
-        let _ = std::fs::remove_file(&bad);
-        let empty = Connection::open(&bad).unwrap();
+        let incomplete = format!("{}.incomplete", scratch.0);
+        let empty = Connection::open(&incomplete).unwrap();
         empty.execute_batch("CREATE TABLE unrelated (a)").unwrap();
-        refused("SQLite, but not this schema");
+        refused(&incomplete, "SQLite, but not this schema");
 
         // A file carrying its own code where a table belongs: the restore copies
         // pages, so that schema would become the one the hub runs every statement
@@ -3614,7 +3614,7 @@ mod tests {
                 "DROP TABLE session; CREATE VIEW session AS SELECT 1 AS token_hash, 2 AS expires_at",
             )
             .unwrap();
-        refused("a view where a table belongs");
+        refused(&incomplete, "a view where a table belongs");
 
         // Eight tables with the right names and none of the right columns. Every
         // gate above passes: it is a healthy SQLite file, it carries no view or
@@ -3623,23 +3623,23 @@ mod tests {
         // columns would become the ones the hub runs every statement against,
         // leaving the panel reporting a failed restore over a database already
         // replaced.
-        let _ = std::fs::remove_file(&bad);
-        let shaped = Connection::open(&bad).unwrap();
+        let wrong_columns = format!("{}.wrong-columns", scratch.0);
+        let shaped = Connection::open(&wrong_columns).unwrap();
         for table in TABLES {
             shaped.execute_batch(&format!("CREATE TABLE {table} (x TEXT)")).unwrap();
         }
         shaped.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}")).unwrap();
         // Which table fails first follows the order of TABLES and is incidental;
         // naming the table and the columns is what matters.
-        let missing = refused("tables without their columns");
+        let missing = refused(&wrong_columns, "tables without their columns");
         assert!(missing.contains("表缺少字段"), "{missing}");
 
         // From a hub carrying a schema this build has never seen.
-        let _ = std::fs::remove_file(&bad);
-        let newer = Connection::open(&bad).unwrap();
+        let copy = format!("{}.copy", scratch.0);
+        let newer = Connection::open(&copy).unwrap();
         newer.execute_batch(SCHEMA).unwrap();
         newer.execute_batch(&format!("PRAGMA user_version = {}", SCHEMA_VERSION + 1)).unwrap();
-        refused("from a newer hub");
+        refused(&copy, "from a newer hub");
 
         newer.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}")).unwrap();
         // Every table right, and SQL of the file's own that every later write
@@ -3647,9 +3647,9 @@ mod tests {
         newer
             .execute_batch("CREATE TRIGGER t AFTER INSERT ON session BEGIN UPDATE node SET remark = 'x'; END")
             .unwrap();
-        refused("a trigger beside the right tables");
+        refused(&copy, "a trigger beside the right tables");
         newer.execute_batch("DROP TRIGGER t").unwrap();
-        db.check_backup(&bad).unwrap();
+        db.check_backup(&copy).unwrap();
     }
 
     /// `oldest` is what the data page compares against the retention window, so it
