@@ -1,6 +1,6 @@
 //! Administrator-initiated rolling updates for nodes with the local updater enabled.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::MutexGuard;
 use std::time::{Duration, Instant};
 
@@ -13,11 +13,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::api::{answer, Admin};
+use crate::desktop_agent;
 use crate::{App, Shared, AGENT_REPO, AGENT_SIGNING_KEY, MAX_AGENT_BINARY};
 
 const POLL_LIFETIME: Duration = Duration::from_secs(90);
 const NODE_DEADLINE: Duration = Duration::from_secs(180);
 const BATCH_SIZE: usize = 4;
+const LINUX_TARGETS: &[&str] = &["x86_64", "aarch64"];
+static STAGING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
 fn version(text: &str) -> Option<(u32, u32, u32)> {
     let mut parts = text.split('.');
@@ -27,9 +30,15 @@ fn version(text: &str) -> Option<(u32, u32, u32)> {
 
 #[derive(Default)]
 pub(crate) struct Controller {
-    seen: HashMap<i64, (String, Instant)>,
+    seen: HashMap<i64, Poll>,
     job: Option<Job>,
     last_id: u64,
+}
+
+struct Poll {
+    version: String,
+    desktop: Option<&'static str>,
+    at: Instant,
 }
 
 struct Job {
@@ -37,13 +46,23 @@ struct Job {
     version: String,
     nodes: Vec<Target>,
     paused: bool,
-    packages: [Bytes; 2],
+    packages: HashMap<&'static str, Bytes>,
 }
 
 struct Target {
     id: i64,
     name: String,
     state: Phase,
+    desktop: Option<&'static str>,
+}
+
+impl Target {
+    fn architectures(&self) -> &[&'static str] {
+        match &self.desktop {
+            Some(target) => std::slice::from_ref(target),
+            None => LINUX_TARGETS,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -90,8 +109,8 @@ impl Job {
         self.in_flight() || (!self.paused && self.nodes.iter().any(|node| node.state == Phase::Waiting))
     }
 
-    fn assigned(&self, node: i64) -> bool {
-        self.nodes.iter().any(|t| t.id == node && matches!(t.state, Phase::Active(_)))
+    fn assigned(&self, node: i64) -> Option<&Target> {
+        self.nodes.iter().find(|t| t.id == node && matches!(t.state, Phase::Active(_)))
     }
 
     fn finish(&mut self, node: i64, updated: bool) {
@@ -107,7 +126,7 @@ impl Job {
 impl Controller {
     fn tick(&mut self) {
         let now = Instant::now();
-        self.seen.retain(|_, (_, at)| now.duration_since(*at) < POLL_LIFETIME);
+        self.seen.retain(|_, poll| now.duration_since(poll.at) < POLL_LIFETIME);
         if let Some(job) = &mut self.job {
             job.reserve(now);
         }
@@ -121,9 +140,16 @@ impl Controller {
             .nodes()?
             .into_iter()
             .filter_map(|node| {
-                let (current, _) = self.seen.get(&node.id)?;
-                if online.contains_key(&node.id) && version(current).is_some_and(|current| current < target) {
-                    Some(Target { id: node.id, name: node.name, state: Phase::Waiting })
+                let poll = self.seen.get(&node.id)?;
+                if online.contains_key(&node.id)
+                    && version(&poll.version).is_some_and(|current| current < target)
+                {
+                    Some(Target {
+                        id: node.id,
+                        name: node.name,
+                        state: Phase::Waiting,
+                        desktop: poll.desktop,
+                    })
                 } else {
                     None
                 }
@@ -173,6 +199,12 @@ pub(crate) struct VersionQuery {
 }
 
 #[derive(Deserialize)]
+pub(crate) struct DesktopPollQuery {
+    version: String,
+    target: String,
+}
+
+#[derive(Deserialize)]
 pub(crate) struct Failure {
     id: u64,
 }
@@ -188,21 +220,39 @@ pub(crate) async fn poll(
     headers: HeaderMap,
     Query(query): Query<VersionQuery>,
 ) -> Response {
-    let Some(node) = get_node(&app, &headers) else {
+    record_poll(&app, &headers, query.version, None)
+}
+
+pub(crate) async fn poll_desktop(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+    Query(query): Query<DesktopPollQuery>,
+) -> Response {
+    let Some(asset) = desktop_agent::asset(&query.target) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    record_poll(&app, &headers, query.version, Some(asset.target()))
+}
+
+fn record_poll(app: &App, headers: &HeaderMap, current: String, desktop: Option<&'static str>) -> Response {
+    let Some(node) = get_node(app, headers) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    if version(&query.version).is_none() {
+    if version(&current).is_none() {
         return StatusCode::BAD_REQUEST.into_response();
     }
-
-    let mut state = controller(&app);
-    state.seen.insert(node, (query.version.clone(), Instant::now()));
+    let mut state = controller(app);
+    state.seen.insert(node, Poll { version: current.clone(), desktop, at: Instant::now() });
     let offer = state.job.as_mut().and_then(|job| {
-        if job.assigned(node) && query.version == job.version && reports_version(&app, node, &job.version) {
+        if job.assigned(node)?.desktop != desktop {
+            return None;
+        }
+        if current == job.version && reports_version(app, node, &job.version) {
             job.finish(node, true);
             job.reserve(Instant::now());
+            return None;
         }
-        job.assigned(node).then_some(Offer { id: job.id, version: &job.version })
+        Some(Offer { id: job.id, version: &job.version })
     });
     no_store(Json(json!({ "upgrade": offer })))
 }
@@ -229,16 +279,18 @@ pub(crate) async fn download(
     let Some(node) = get_node(&app, &headers) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    let index = match arch.as_str() {
-        "x86_64" => 0,
-        "aarch64" => 1,
-        _ => return StatusCode::NOT_FOUND.into_response(),
-    };
     let package = controller(&app)
         .job
         .as_ref()
-        .filter(|job| job.id == id && job.assigned(node))
-        .map(|job| job.packages[index].clone());
+        .filter(|job| job.id == id)
+        .and_then(|job| {
+            let node = job.assigned(node)?;
+            if !node.architectures().contains(&arch.as_str()) {
+                return None;
+            }
+            job.packages.get(arch.as_str())
+        })
+        .cloned();
     match package {
         Some(package) => no_store(([(header::CONTENT_TYPE, "application/octet-stream")], package)),
         None => StatusCode::NOT_FOUND.into_response(),
@@ -246,18 +298,23 @@ pub(crate) async fn download(
 }
 
 async fn package(app: &App, arch: &str, version: &str) -> Result<Bytes, String> {
-    let url = crate::proxied(
-        app,
-        format!(
-        "https://github.com/{AGENT_REPO}/releases/download/v{version}/monitor-agent-{arch}-unknown-linux-musl"
-    ),
-    );
+    let desktop = desktop_agent::asset(arch);
+    let file = match &desktop {
+        Some(asset) => asset.filename.to_owned(),
+        None => format!("monitor-agent-{arch}-unknown-linux-musl"),
+    };
+    let url =
+        crate::proxied(app, format!("https://github.com/{AGENT_REPO}/releases/download/v{version}/{file}"));
     let sig = format!("{url}.sig");
     let (binary, mut signature) = tokio::try_join!(
         crate::fetch_asset(app, &url, "agent binary", MAX_AGENT_BINARY),
         crate::fetch_asset(app, &sig, "agent signature", 64),
     )?;
-    if !crate::relayable(&AGENT_SIGNING_KEY, &binary, &signature, arch) {
+    let valid = match desktop {
+        Some(asset) => asset.built_for(&binary) && crate::signed(&AGENT_SIGNING_KEY, &binary, &signature),
+        None => crate::relayable(&AGENT_SIGNING_KEY, &binary, &signature, arch),
+    };
+    if !valid {
         return Err(format!("invalid signature or architecture for {arch}"));
     }
     signature.extend(binary);
@@ -293,28 +350,46 @@ pub(crate) async fn start(_: Admin, State(app): State<Shared>, Json(query): Json
     if version(&query.version).is_none() {
         return answer(StatusCode::BAD_REQUEST, "Agent 版本格式有误");
     }
-    if let Err(response) = ready_targets(&app, &query.version) {
-        return *response;
-    }
-    if crate::api::latest_tag(&app, AGENT_REPO).await.as_deref() != Some(query.version.as_str()) {
-        return answer(StatusCode::CONFLICT, "只能升级到已发布的最新 Agent 版本，请刷新更新页");
-    }
-    let packages = match tokio::try_join!(
-        package(&app, "x86_64", &query.version),
-        package(&app, "aarch64", &query.version)
-    ) {
-        Ok((x86, arm)) => [x86, arm],
-        Err(error) => {
-            tracing::warn!("staging Agent upgrade {}: {error}", query.version);
-            return answer(StatusCode::BAD_GATEWAY, "无法下载或验证这版 Agent 的安装包");
-        }
+    let Ok(_staging) = STAGING.try_acquire() else {
+        return answer(StatusCode::CONFLICT, "正在准备 Agent 安装包");
     };
-
-    let mut state = controller(&app);
-    let nodes = match checked_targets(&app, &state, &query.version) {
+    let nodes = match checked_targets(&app, &controller(&app), &query.version) {
         Ok(nodes) => nodes,
         Err(response) => return *response,
     };
+    if crate::api::latest_tag(&app, AGENT_REPO).await.as_deref() != Some(query.version.as_str()) {
+        return answer(StatusCode::CONFLICT, "只能升级到已发布的最新 Agent 版本，请刷新更新页");
+    }
+    let architectures: BTreeSet<_> =
+        nodes.iter().flat_map(|node| node.architectures().iter().copied()).collect();
+    let mut fetches = tokio::task::JoinSet::new();
+    for arch in architectures {
+        let app = app.clone();
+        let version = query.version.clone();
+        fetches.spawn(async move { package(&app, arch, &version).await.map(|bytes| (arch, bytes)) });
+    }
+    let mut packages = HashMap::new();
+    while let Some(result) = fetches.join_next().await {
+        match result.map_err(|error| error.to_string()).and_then(|result| result) {
+            Ok((arch, bytes)) => {
+                packages.insert(arch, bytes);
+            }
+            Err(error) => {
+                tracing::warn!("staging Agent upgrade {}: {error}", query.version);
+                return answer(StatusCode::BAD_GATEWAY, "无法下载或验证这版 Agent 的安装包");
+            }
+        }
+    }
+
+    let mut state = controller(&app);
+    let mut nodes = match checked_targets(&app, &state, &query.version) {
+        Ok(nodes) => nodes,
+        Err(response) => return *response,
+    };
+    nodes.retain(|node| node.architectures().iter().all(|arch| packages.contains_key(arch)));
+    if nodes.is_empty() {
+        return answer(StatusCode::CONFLICT, "节点状态有变化，请重新发起升级");
+    }
     let id = (chrono::Utc::now().timestamp_millis() as u64).max(state.last_id + 1);
     state.last_id = id;
     let mut job = Job { id, version: query.version, nodes, paused: false, packages };
@@ -335,10 +410,6 @@ fn checked_targets(app: &App, state: &Controller, target: &str) -> Result<Vec<Ta
     Ok(nodes)
 }
 
-fn ready_targets(app: &App, target: &str) -> Result<(), Box<Response>> {
-    checked_targets(app, &controller(app), target).map(|_| ())
-}
-
 pub(crate) async fn pause(_: Admin, State(app): State<Shared>) -> Response {
     if let Some(job) = controller(&app).job.as_mut() {
         job.paused = true;
@@ -355,10 +426,10 @@ mod tests {
             id: 1,
             version: "1.3.0".to_owned(),
             nodes: (1..=7)
-                .map(|id| Target { id, name: format!("node {id}"), state: Phase::Waiting })
+                .map(|id| Target { id, name: format!("node {id}"), state: Phase::Waiting, desktop: None })
                 .collect(),
             paused: false,
-            packages: [Bytes::new(), Bytes::new()],
+            packages: HashMap::new(),
         }
     }
 
@@ -367,12 +438,12 @@ mod tests {
         let now = Instant::now();
         let mut job = batch();
         job.reserve(now);
-        assert!(job.assigned(1));
-        assert!(!job.assigned(2));
+        assert!(job.assigned(1).is_some());
+        assert!(job.assigned(2).is_none());
         job.finish(1, true);
         job.reserve(now);
         for id in 2..=5 {
-            assert!(job.assigned(id));
+            assert!(job.assigned(id).is_some());
         }
         job.finish(2, false);
         for id in 3..=5 {
@@ -380,7 +451,7 @@ mod tests {
         }
         job.reserve(now);
         assert!(job.paused && !job.running());
-        assert!(!job.assigned(6));
+        assert!(job.assigned(6).is_none());
     }
 
     #[test]
@@ -389,7 +460,7 @@ mod tests {
         let mut job = batch();
         job.reserve(now);
         job.reserve(now + NODE_DEADLINE);
-        assert!(!job.assigned(2));
+        assert!(job.assigned(2).is_none());
         assert_eq!(job.nodes[0].state, Phase::Failed);
     }
 
@@ -402,10 +473,12 @@ mod tests {
         let mut job = batch();
         job.nodes[0].id = first;
         job.nodes[1].id = second;
-        job.packages[0] = Bytes::from_static(b"fixture package");
+        job.packages.insert("x86_64", Bytes::from_static(b"linux package"));
+        job.packages.insert("aarch64-apple-darwin", Bytes::from_static(b"fixture package"));
+        job.nodes[0].desktop = Some("aarch64-apple-darwin");
         controller(&app).job = Some(job);
 
-        let path = || Path(("x86_64".to_owned(), 1));
+        let path = || Path(("aarch64-apple-darwin".to_owned(), 1));
         let auth = |token: &str| {
             let mut headers = HeaderMap::new();
             headers.insert(header::AUTHORIZATION, format!("Bearer {token}").parse().unwrap());
@@ -415,8 +488,19 @@ mod tests {
         assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
         let waiting = download(State(app.clone()), auth("second"), path()).await;
         assert_eq!(waiting.status(), StatusCode::NOT_FOUND);
-        let selected = download(State(app), auth("first"), path()).await;
+        let wrong_target = download(State(app.clone()), auth("first"), Path(("x86_64".into(), 1))).await;
+        assert_eq!(wrong_target.status(), StatusCode::NOT_FOUND);
+        let selected = download(State(app.clone()), auth("first"), path()).await;
         assert_eq!(selected.status(), StatusCode::OK);
         assert_eq!(axum::body::to_bytes(selected.into_body(), 1024).await.unwrap(), "fixture package");
+        {
+            let mut state = controller(&app);
+            let job = state.job.as_mut().unwrap();
+            job.finish(first, true);
+            job.reserve(Instant::now());
+        }
+        let old_linux = download(State(app), auth("second"), Path(("x86_64".into(), 1))).await;
+        assert_eq!(old_linux.status(), StatusCode::OK);
+        assert_eq!(axum::body::to_bytes(old_linux.into_body(), 1024).await.unwrap(), "linux package");
     }
 }

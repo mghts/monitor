@@ -80,7 +80,9 @@ try {
     }
     $version = & $candidate --version
     if ($LASTEXITCODE -ne 0 -or -not $version) { throw 'The downloaded Agent cannot run on this computer.' }
-    @{ Server = $Server; Token = $Token; Interval = $Interval } |
+    $capability = try { & $candidate --managed-upgrade-capability 2>$null } catch { $null }
+    $managed = ($LASTEXITCODE -eq 0 -and $capability -eq 'desktop-supervisor-v1')
+    @{ Server = $Server; Token = $Token; Interval = $Interval; ManagedUpgrades = $managed } |
         ConvertTo-Json -Compress | Set-Content -LiteralPath $settingsFile -Encoding UTF8
 
     # Keep credentials in the current user's local profile.
@@ -92,7 +94,10 @@ $config = Get-Content -LiteralPath (Join-Path $root 'config.json') -Raw | Conver
 $env:MONITOR_SERVER = [string]$config.Server
 $env:MONITOR_TOKEN = [string]$config.Token
 $ErrorActionPreference = 'Continue'
-& (Join-Path $root 'monitor-agent.exe') --interval ([string]$config.Interval) *>> (Join-Path $root 'agent.log')
+$agentArguments = @()
+if ($config.ManagedUpgrades) { $agentArguments += '--supervise-agent-updates' }
+$agentArguments += @('--interval', [string]$config.Interval)
+& (Join-Path $root 'monitor-agent.exe') @agentArguments *>> (Join-Path $root 'agent.log')
 exit $LASTEXITCODE
 '@
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($runner))
@@ -104,6 +109,7 @@ exit $LASTEXITCODE
     $binaryChanged = $false
     $configChanged = $false
     $createdTask = $false
+    $actionChanged = $false
     try {
         if ($wasActive) {
             Stop-ScheduledTask -TaskName $taskName -TaskPath '\'
@@ -117,7 +123,8 @@ exit $LASTEXITCODE
         # Only stop processes from this user's exact managed executable path.
         if ($hadBinary) {
             $previousAgents = Get-CimInstance Win32_Process -Filter "Name='monitor-agent.exe'" |
-                Where-Object { $_.ExecutablePath -eq $binary }
+                Where-Object { $_.ExecutablePath -eq $binary } |
+                Sort-Object { if ($_.CommandLine -match '--supervise-agent-updates') { 0 } else { 1 } }
             foreach ($process in $previousAgents) {
                 $agent = Get-Process -Id $process.ProcessId -ErrorAction SilentlyContinue
                 if (-not $agent) { continue }
@@ -130,8 +137,8 @@ exit $LASTEXITCODE
         $binaryChanged = $true
         Install-File $settingsFile $config $hadConfig
         $configChanged = $true
+        $action = New-ScheduledTaskAction -Execute $powershell -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand $encoded"
         if ($null -eq $task) {
-            $action = New-ScheduledTaskAction -Execute $powershell -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand $encoded"
             $trigger = New-ScheduledTaskTrigger -AtLogOn -User $identity.Name
             $principal = New-ScheduledTaskPrincipal -UserId $identity.Name -LogonType Interactive -RunLevel Limited
             $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
@@ -140,10 +147,15 @@ exit $LASTEXITCODE
             $null = Register-ScheduledTask -TaskName $taskName -TaskPath '\' -Action $action `
                 -Trigger $trigger -Principal $principal -Settings $settings
             $createdTask = $true
+        } elseif ($task.Actions.Count -ne 1 -or $task.Actions[0].Execute -ne $action.Execute -or
+                  $task.Actions[0].Arguments -ne $action.Arguments) {
+            $null = Set-ScheduledTask -TaskName $taskName -TaskPath '\' -Action $action
+            $actionChanged = $true
         }
         Start-ScheduledTask -TaskName $taskName -TaskPath '\'
     } catch {
         if ($createdTask) { Unregister-ScheduledTask -TaskName $taskName -TaskPath '\' -Confirm:$false }
+        if ($actionChanged) { $null = Set-ScheduledTask -TaskName $taskName -TaskPath '\' -Action $task.Actions }
         if ($configChanged) { Restore-File $config $hadConfig }
         if ($binaryChanged) { Restore-File $binary $hadBinary }
         if ($restartPrevious) { Start-ScheduledTask -TaskName $taskName -TaskPath '\' }

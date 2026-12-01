@@ -28,7 +28,8 @@ $hubProcess = Start-Process -FilePath $path -ArgumentList "--listen $listen" -Wo
 
 function Agent-Processes {
     Get-CimInstance Win32_Process -Filter "Name='monitor-agent.exe'" |
-        Where-Object { $_.ExecutablePath -eq (Join-Path $agentRoot 'monitor-agent.exe') }
+        Where-Object { $_.ExecutablePath -eq (Join-Path $agentRoot 'monitor-agent.exe') -and
+                       $_.CommandLine -notmatch '--supervise-agent-updates' }
 }
 
 try {
@@ -55,6 +56,14 @@ try {
     Wait-For 'the task to report node metrics' {
         $node = (Invoke-RestMethod -UseBasicParsing -Uri "$url/api/nodes").nodes[0]
         $node.online -and $null -ne $node.metrics -and @(Agent-Processes).Count -eq 1
+    }
+    $version = [version](Invoke-RestMethod -UseBasicParsing -Uri "$url/api/nodes" -WebSession $adminSession).nodes[0].agent_version
+    if ($version -ge [version]'1.5.0') {
+        $nextVersion = "$($version.Major).$($version.Minor).$($version.Build + 1)"
+        Wait-For 'the Windows supervisor to register for managed upgrades' {
+            $status = Invoke-RestMethod -UseBasicParsing -Uri "$url/api/agent-upgrades?version=$nextVersion" -WebSession $adminSession
+            $status.eligible -eq 1
+        }
     }
     $previous = (Agent-Processes).ProcessId
     & $installer -Server $url -Token $token

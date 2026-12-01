@@ -62,9 +62,3 @@ export function registerCommand(site: string, key: string, seconds: number | und
 export function uninstallCommand(site: string) {
   return scriptCommand(site, () => ["--uninstall"])
 }
-
-// The installer reuses the saved Hub address and token on Linux and macOS.
-// Managed upgrades use the Linux service installer.
-export function upgradeCommand(site: string, managed = false) {
-  return scriptCommand(site, () => managed ? ["--upgrade", "--manage-upgrades"] : ["--upgrade"])
-}

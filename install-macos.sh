@@ -82,6 +82,14 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
 read_plist() { /usr/libexec/PlistBuddy -c "Print $1" "$plist" 2>/dev/null; }
+installed_managed=0
+interval_flag=1
+interval_value=2
+if [ -f "$plist" ] && [ "$(read_plist :ProgramArguments:1 || true)" = --supervise-agent-updates ]; then
+	installed_managed=1
+	interval_flag=2
+	interval_value=3
+fi
 if [ "$upgrade" -eq 1 ]; then
 	[ -f "$bin" ] && [ -f "$plist" ] ||
 		die "no Agent is installed for this user; use the macOS command from the Hub panel"
@@ -94,7 +102,7 @@ if [ "$upgrade" -eq 1 ]; then
 	validate_config
 else
 	if [ -z "$interval" ] && [ -f "$plist" ]; then
-		interval=$(read_plist :ProgramArguments:2 || true)
+		interval=$(read_plist ":ProgramArguments:$interval_value" || true)
 	fi
 	interval=${interval:-1}
 fi
@@ -113,6 +121,12 @@ actual=$(shasum -a 256 "$candidate" | awk '{print $1}')
 [ "${#expected}" -eq 64 ] && [ "$actual" = "$expected" ] || die "the Agent download failed its SHA-256 check"
 chmod 700 "$candidate"
 version=$("$candidate" --version) || die "the downloaded Agent cannot run on this Mac"
+managed=0
+managed_argument=''
+if [ "$("$candidate" --managed-upgrade-capability 2>/dev/null || true)" = desktop-supervisor-v1 ]; then
+	managed=1
+	managed_argument='<string>--supervise-agent-updates</string>'
+fi
 
 xml() { printf '%s' "$1" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g'; }
 definition=$(mktemp "$agents/.monitor-agent.XXXXXX")
@@ -122,9 +136,16 @@ if [ "$upgrade" -eq 1 ]; then
 		/usr/libexec/PlistBuddy -c "Set :EnvironmentVariables:MONITOR_SERVER $server" "$definition"
 	fi
 	if [ -n "$interval" ]; then
-		[ "$(read_plist :ProgramArguments:1 || true)" = --interval ] ||
+		[ "$(read_plist ":ProgramArguments:$interval_flag" || true)" = --interval ] ||
 			die "the installed LaunchAgent has no reporting interval to replace"
-		/usr/libexec/PlistBuddy -c "Set :ProgramArguments:2 $interval" "$definition"
+		/usr/libexec/PlistBuddy -c "Set :ProgramArguments:$interval_value $interval" "$definition"
+	fi
+	if [ "$installed_managed" -ne "$managed" ]; then
+		if [ "$managed" -eq 1 ]; then
+			/usr/libexec/PlistBuddy -c 'Add :ProgramArguments:1 string --supervise-agent-updates' "$definition"
+		else
+			/usr/libexec/PlistBuddy -c 'Delete :ProgramArguments:1' "$definition"
+		fi
 	fi
 else
 	cat >"$definition" <<EOF
@@ -133,7 +154,7 @@ else
 <plist version="1.0"><dict>
   <key>Label</key><string>$label</string>
   <key>ProgramArguments</key><array>
-    <string>$(xml "$bin")</string><string>--interval</string><string>$interval</string>
+    <string>$(xml "$bin")</string>$managed_argument<string>--interval</string><string>$interval</string>
   </array>
   <key>EnvironmentVariables</key><dict>
     <key>MONITOR_SERVER</key><string>$(xml "$server")</string>

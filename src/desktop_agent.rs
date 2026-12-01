@@ -45,6 +45,10 @@ pub fn asset(target: &str) -> Option<Asset> {
 }
 
 impl Asset {
+    pub(crate) fn target(&self) -> &'static str {
+        self.filename.trim_start_matches("monitor-agent-").trim_end_matches(".exe")
+    }
+
     pub async fn verified_hash(
         &self,
         binary: &[u8],
@@ -57,7 +61,7 @@ impl Asset {
         (hash == self.v1_4_0_sha256 || verify_signature.await).then_some(hash)
     }
 
-    fn built_for(&self, binary: &[u8]) -> bool {
+    pub(crate) fn built_for(&self, binary: &[u8]) -> bool {
         match self.format {
             Format::MachO(cpu) => {
                 binary.starts_with(&0xfeed_facfu32.to_le_bytes())

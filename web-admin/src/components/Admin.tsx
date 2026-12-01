@@ -99,7 +99,7 @@ export function Admin({
         ) : path === "/admin/settings" ? (
           <SettingsTab onSaved={reloadMe} />
         ) : path === "/admin/update" ? (
-          <Update versions={versions} reload={reload} nodes={nodes} site={site} refusal={refusal} />
+          <Update versions={versions} reload={reload} nodes={nodes} />
         ) : (
           <Nodes nodes={nodes} refresh={refresh} site={site} refusal={refusal} />
         )}

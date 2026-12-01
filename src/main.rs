@@ -839,6 +839,7 @@ fn router(app: Shared) -> Router {
                 .route("/api/agent/echo", get(agent_ws::echo))
                 .route("/api/agent/register", post(api::agent_register))
                 .route("/api/agent/upgrade", get(upgrade::poll).post(upgrade::failed))
+                .route("/api/agent/upgrade/desktop", get(upgrade::poll_desktop))
                 .route("/api/agent/upgrade/{arch}/{id}", get(upgrade::download))
                 .route("/install.sh", get(install_script))
                 .route("/install-macos.sh", get(install_macos))
