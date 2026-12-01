@@ -61,6 +61,11 @@ pub struct App {
     /// and its latest report. A single map, since connectivity and current
     /// figures are one fact about a node rather than two. See `agent_ws`.
     pub agents: RwLock<HashMap<i64, Agent>>,
+    /// Runtime identity of this host. It is deliberately independent of the database.
+    local_boot_id: Option<String>,
+    /// Optional per-host credential for installations where the Agent and Hub see
+    /// different kernels, or where more than one Agent runs on the host.
+    local_agent_token_file: Option<PathBuf>,
     /// Each node's newest traffic reading, booked about once a minute rather
     /// than with every report. Per node rather than per connection; see
     /// `agent_ws::file`.
@@ -111,6 +116,8 @@ impl App {
         Self {
             db,
             agents: RwLock::default(),
+            local_boot_id: None,
+            local_agent_token_file: None,
             readings: Mutex::default(),
             snapshot: Mutex::default(),
             throttle: auth::Throttle::default(),
@@ -659,7 +666,18 @@ async fn run() -> Result<()> {
         warn!("SQLite keeps its temporary files in its default directory: {e:#}");
     }
     let (notes, inbox) = tokio::sync::mpsc::channel(notify::QUEUE);
-    let app = Arc::new(App::new(Db::open(&args.database)?, args.site.clone(), args.themes, notes));
+    let mut app = App::new(Db::open(&args.database)?, args.site.clone(), args.themes, notes);
+    #[cfg(target_os = "linux")]
+    {
+        app.local_boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .ok()
+            .map(|boot| boot.trim().to_owned())
+            .filter(|boot| !boot.is_empty());
+    }
+    app.local_agent_token_file = std::env::var_os("MONITOR_HUB_LOCAL_AGENT_TOKEN_FILE")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from);
+    let app = Arc::new(app);
     let url = advertised_url(&args.site, args.listen);
     first_run(&app, &url)?;
     let port = args.listen.port();

@@ -466,6 +466,32 @@ fn node_view<'a>(
     }
 }
 
+/// Reads the designated local Agent's token or Linux installer environment file.
+/// The file is a deployment input outside the database and the token is never
+/// returned with the node snapshot.
+fn local_agent_id(app: &App, path: &std::path::Path) -> Option<i64> {
+    use std::io::Read;
+
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut contents = String::new();
+    std::fs::File::open(path).ok()?.take(4097).read_to_string(&mut contents).ok()?;
+    if contents.len() > 4096 {
+        return None;
+    }
+    let token = contents
+        .lines()
+        .filter_map(|line| line.strip_prefix("MONITOR_TOKEN="))
+        .next_back()
+        .unwrap_or(&contents)
+        .trim();
+    if token.is_empty() || !token.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte)) {
+        return None;
+    }
+    app.db.node_by_token(token).ok().flatten()
+}
+
 /// Runs `f` on the views of every node the audience may see. One traffic query
 /// and one read of the agents for the whole list, since this is what every
 /// visitor to the public page loads; the views borrow from both, so the read is
@@ -473,14 +499,24 @@ fn node_view<'a>(
 fn with_visible_nodes<T>(
     app: &App,
     full: bool,
-    f: impl FnOnce(&[NodeView<'_>]) -> T,
+    f: impl FnOnce(&[NodeView<'_>], Option<i64>) -> T,
 ) -> Result<T, anyhow::Error> {
     let nodes = app.db.nodes()?;
     let traffic = app.db.all_traffic();
     // Read before the agents' lock, as the two above are: a read of the
     // database can wait on a batch commit.
     let hub = app.db.hub_zone();
+    let configured_agent = app.local_agent_token_file.as_deref().map(|path| local_agent_id(app, path));
     let agents = app.agents.read().unwrap_or_else(|e| e.into_inner());
+    let local_agent = if let Some(configured) = configured_agent {
+        configured.filter(|id| agents.get(id).is_some_and(|agent| agent.metrics.is_some()))
+    } else {
+        app.local_boot_id.as_deref().and_then(|boot_id| {
+            let mut matches = agents.iter().filter(|(_, agent)| agent.kernel_boot_id() == Some(boot_id));
+            let (&id, _) = matches.next()?;
+            matches.next().is_none().then_some(id)
+        })
+    };
     let none = Traffic::default();
     let now = Utc::now();
     let views: Vec<_> = nodes
@@ -488,7 +524,8 @@ fn with_visible_nodes<T>(
         .filter(|n| full || n.public)
         .map(|n| node_view(n, agents.get(&n.id), traffic.get(&n.id).unwrap_or(&none), full, now, &hub))
         .collect();
-    Ok(f(&views))
+    let visible_local_agent = local_agent.filter(|id| views.iter().any(|node| node.id == *id));
+    Ok(f(&views, visible_local_agent))
 }
 
 pub async fn nodes(State(app): State<Shared>, headers: HeaderMap) -> Response {
@@ -724,12 +761,17 @@ fn current<T>(app: &App, full: bool, read: impl FnOnce(&mut Frame) -> T) -> T {
         #[derive(serde::Serialize)]
         struct Snapshot<'a, 'b> {
             admin: bool,
+            hub_node_id: Option<i64>,
             nodes: &'a [NodeView<'b>],
         }
         // Into a String, which cannot fail. A database error lists no nodes.
-        let build = |nodes: &[NodeView<'_>]| serde_json::to_string(&Snapshot { admin: full, nodes });
-        let json =
-            with_visible_nodes(app, full, build).unwrap_or_else(|_| build(&[])).unwrap_or_default().into();
+        let build = |nodes: &[NodeView<'_>], hub_node_id| {
+            serde_json::to_string(&Snapshot { admin: full, hub_node_id, nodes })
+        };
+        let json = with_visible_nodes(app, full, build)
+            .unwrap_or_else(|_| build(&[], None))
+            .unwrap_or_default()
+            .into();
         *frame = Frame { at: now, json, gzip: None };
     }
     read(frame)
@@ -2605,7 +2647,7 @@ mod tests {
 
     /// Every visible node as a `Value`, for assertions on single fields.
     fn visible_nodes(app: &App, full: bool) -> Result<Vec<Value>, anyhow::Error> {
-        with_visible_nodes(app, full, |views| {
+        with_visible_nodes(app, full, |views, _| {
             views.iter().map(|v| serde_json::to_value(v).unwrap()).collect()
         })
     }
@@ -3355,6 +3397,58 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_hub_host_follows_the_current_kernel_across_a_migration() {
+        let mut app = app();
+        let a = node(&app, "a", true);
+        let b = node(&app, "b", true);
+        let private = node(&app, "private", false);
+        let frame = |app: &App, full| {
+            invalidate_snapshot(app);
+            serde_json::from_str::<Value>(live_snapshot(app, full).as_str()).unwrap()
+        };
+        let _a = connect(&app, a, json!({"boot_id": "kernel-a/nic-a"}));
+        app.local_boot_id = Some("kernel-a".into());
+        assert_eq!(frame(&app, false)["hub_node_id"], a);
+
+        app.local_boot_id = Some("kernel-b".into());
+        assert!(frame(&app, false)["hub_node_id"].is_null(), "the old Agent is still connected");
+        let _b = connect(&app, b, json!({"boot_id": "kernel-b/nic-b"}));
+        let public = frame(&app, false);
+        assert_eq!(public["hub_node_id"], b);
+        assert!(!public.to_string().contains("kernel-b"));
+
+        let _private = connect(&app, private, json!({"boot_id": "kernel-b/another-nic"}));
+        assert!(frame(&app, false)["hub_node_id"].is_null(), "a second match is ambiguous");
+        assert!(frame(&app, true)["hub_node_id"].is_null());
+
+        app.agents.write().unwrap().remove(&b);
+        assert!(frame(&app, false)["hub_node_id"].is_null(), "the only match is now private");
+        assert_eq!(frame(&app, true)["hub_node_id"], private);
+    }
+
+    #[test]
+    fn a_local_credential_selects_one_reporting_agent_and_can_change() {
+        let mut app = app();
+        let tmp = crate::TempDir::new("local-agent");
+        let file = tmp.0.join("agent.env");
+        app.local_agent_token_file = Some(file.clone());
+        app.local_boot_id = Some("kernel".into());
+        let a = node(&app, "a", true);
+        let b = node(&app, "b", true);
+        let _a = connect(&app, a, json!({"boot_id": "kernel/nic-a"}));
+        let hub_id = || with_visible_nodes(&app, false, |_, id| id).unwrap();
+        assert_eq!(hub_id(), None, "an explicit credential takes precedence");
+
+        std::fs::write(&file, "MONITOR_SERVER=https://hub.example\nMONITOR_TOKEN=token-of-a\n").unwrap();
+        assert_eq!(hub_id(), Some(a));
+        std::fs::write(&file, "token-of-b\n").unwrap();
+        assert_eq!(hub_id(), None, "the replacement has yet to report");
+        let _b = connect(&app, b, json!({"boot_id": "other/kernel"}));
+        assert_eq!(hub_id(), Some(b));
+        assert!(!live_snapshot(&app, false).as_str().contains("token-of-b"));
+    }
+
     /// The panel splits `iface` as text; anything else reaching it would break
     /// the page.
     #[test]
@@ -4031,7 +4125,10 @@ mod tests {
         // that survives the round trip unchanged has them in that order.
         for (frame, full) in [(public.as_str(), false), (admin.as_str(), true)] {
             let parsed: Value = serde_json::from_str(frame).unwrap();
-            assert_eq!(parsed, json!({"nodes": visible_nodes(&app, full).unwrap(), "admin": full}));
+            assert_eq!(
+                parsed,
+                json!({"nodes": visible_nodes(&app, full).unwrap(), "admin": full, "hub_node_id": null})
+            );
             assert_eq!(parsed.to_string(), frame);
         }
         // Caching must never let one audience's payload reach the other.

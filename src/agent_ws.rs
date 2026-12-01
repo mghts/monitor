@@ -108,6 +108,11 @@ pub struct Agent {
 }
 
 impl Agent {
+    /// The kernel's boot ID, before the network-interface digest.
+    pub fn kernel_boot_id(&self) -> Option<&str> {
+        self.metrics.as_ref()?.boot_id.as_ref()?.as_str()?.split('/').next()
+    }
+
     /// The latest report as JSON, `Null` before the first one.
     pub fn metrics_json(&self) -> serde_json::Value {
         self.metrics.as_ref().map_or(serde_json::Value::Null, |m| json!(m))

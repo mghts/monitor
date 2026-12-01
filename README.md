@@ -52,6 +52,14 @@ Get-FileHash .\monitor-hub-x86_64-pc-windows-msvc.exe -Algorithm SHA256
 按 Ctrl+C 停止。以后从同一目录启动即可沿用数据库与主题。需要接入其他机器时，配置 HTTPS 反向代理。
 Windows 和 macOS 目前采用前台启动，升级时停止 Hub、备份数据库并替换二进制。Linux 上仍可使用 systemd 安装脚本或 Docker。
 
+## 识别 Hub 本机节点
+
+在 Linux 上，Hub 会从当前已上报的 Agent 中查找与本机 Linux 启动标识一致的一条节点记录。Hub 和 Agent 共用同一启动标识、且只有一条匹配记录时，`/api/nodes` 和 `/api/ws` 的顶层 `hub_node_id` 会给出该节点 ID。访客只能收到公开节点的 ID。尚未上报、匹配不唯一或节点对当前访问者不可见时返回 `null`。
+
+如果容器读到独立的启动标识、同机配置了多个 Agent，或 Hub 使用 macOS / Windows，可为 Hub 进程设置 `MONITOR_HUB_LOCAL_AGENT_TOKEN_FILE`。它指向当前主机上由 Hub 账号可读的私有文件，内容为本机指定 Agent 的节点 token，或 Linux 安装器生成的 `agent.env`。容器可将该文件只读挂载，保持原凭据的访问权限。Hub 会按该凭据查找已上报的节点。
+
+迁移后，目标主机的 Agent 使用其自己的节点凭据连接新 Hub 并上报。使用凭据文件的部署在目标主机上提供目标 Agent 的凭据文件。识别结果随节点快照更新，由支持该字段的主题使用。
+
 ## 从上游 Docker 部署迁移
 
 1. 在旧 Hub 的「数据」页导出数据库备份。另备份原 Compose 配置，并保留旧镜像的版本或摘要。安装过自定义主题时，也请备份旧 Hub 的整个 `/data` 挂载。复制整个数据目录前先停止旧 Hub，确保 SQLite 数据和 WAL 一致。
