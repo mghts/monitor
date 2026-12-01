@@ -85,7 +85,7 @@ function ManagedUpgrades({ target, hasPending }: { target: string; hasPending: b
 
   let summary = "正在检查可后台升级的节点…"
   if (job?.running) {
-    summary = job.paused ? "等待执行中的节点完成。" : "正在分批升级，失败后会暂停后续批次。"
+    summary = job.paused ? "等待执行中的节点完成。" : "节点会在收到任务后并行升级。"
   } else if (statusUnavailable) {
     summary = "暂时无法查询后台升级状态。"
   } else if (status) {
@@ -97,7 +97,7 @@ function ManagedUpgrades({ target, hasPending }: { target: string; hasPending: b
       {showControls && (
         <div className="flex flex-wrap items-center justify-between gap-2">
           <p className="text-xs text-muted-foreground" role="status">{summary}</p>
-          {job?.running && !job.paused && (
+          {job?.running && !job.paused && job.nodes.some((node) => node.phase === "waiting") && (
             <Button size="sm" variant="secondary" disabled={busy} onClick={() => void change(true)}>暂停后续升级</Button>
           )}
           {!job?.running && (eligible > 0 || busy) && (
@@ -180,7 +180,7 @@ export function Update({ versions, reload, nodes }: {
       {unreachable && (
         <Card className="p-5">
           <p className="text-sm text-muted-foreground">
-            查不到最新版本：这台 hub 连不上 api.github.com。GitHub 代理不作用于这一项。
+            未能从 api.github.com 获取版本。此请求需要 Hub 直连 GitHub。
           </p>
         </Card>
       )}
@@ -266,7 +266,7 @@ export function Update({ versions, reload, nodes }: {
 
       <OptionRow
         title="更新提醒"
-        hint="有新版本时在导航的「更新」旁显示小圆点。关闭只是不再显示圆点，这一页照常检查"
+        hint="有新版本时在导航「更新」旁显示圆点。"
         toggle
       >
         <Switch checked={versions.notice} disabled={saving} onCheckedChange={setNotice} />

@@ -299,13 +299,8 @@ export function Themes() {
           <div className="flex items-center gap-1.5">
             <h3 className="text-sm font-medium">安装主题</h3>
             <Help width="max-w-64 min-[480px]:max-w-112">
-              <p>填主题的 GitHub 仓库地址，例如 <span className="whitespace-nowrap">https://github.com/作者/仓库</span></p>
-              <p>仓库首页、Releases 页的地址都可以，总是安装最新的 release。</p>
-              <p>也可以上传 release 里的 theme.tar.gz，不要选 Source code。</p>
-              <p>两种方式都是同名主题整体替换。</p>
-              <p>
-                主题的 url 指向 GitHub 仓库时，卡片上的 <RefreshCw className="inline size-3" /> 检查更新，版本没变就不下载。
-              </p>
+              <p>输入 GitHub 仓库或 Releases 页地址，安装最新正式版。也可上传发布资产中的 <code>theme.tar.gz</code>。</p>
+              <p>安装会覆盖同名主题。GitHub 主题可在卡片上更新。</p>
             </Help>
             <Button size="sm" variant="ghost" className="-my-1 -mr-2.5 ml-auto h-7" asChild>
               <a href="https://monitor-themes.pages.dev" target="_blank" rel="noreferrer">
@@ -449,10 +444,10 @@ export function Themes() {
           title={`删除 ${doomed.name}？`}
           description={
             doomed.short === "default"
-              ? "装上的这份会从磁盘上删掉，公开页回到 hub 内置的那份默认主题。"
+              ? "删除已安装版本后，将恢复内置默认主题。"
               : doomed.selected
-                ? "这是当前使用的主题，删除后公开页会回到内置的默认主题。"
-                : "主题目录会从磁盘上删掉，重新上传主题包可以装回来。"
+                ? "删除后公开页会使用内置默认主题。"
+                : "删除后可重新安装该主题。"
           }
           confirmLabel="删除"
           busy={!!busy}

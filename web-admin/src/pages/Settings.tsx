@@ -44,14 +44,14 @@ async function siteIcons(file: File) {
     const img = new Image()
     img.src = url
     await img.decode().catch(() => {
-      throw new Error("这张图片打不开，换一张 PNG、SVG 或 ICO 试试")
+      throw new Error("无法打开图片，请选择 PNG、SVG 或 ICO")
     })
     const favicon =
       file.type === "image/svg+xml" && file.size <= ICON_BYTES
         ? await new Promise<string>((resolve, reject) => {
             const reader = new FileReader()
             reader.onload = () => resolve(String(reader.result))
-            reader.onerror = () => reject(new Error("读取图片失败，请重新选择"))
+            reader.onerror = () => reject(new Error("图片读取失败，请重新选择"))
             reader.readAsDataURL(file)
           })
         : drawIcon(img, 64, null, "image/png")
@@ -95,22 +95,9 @@ export function SettingsTab({ onSaved }: { onSaved: () => void }) {
           </Field>
           <Field
             label="历史数据保留天数"
-            hint="1–365 天，超出的自动清理，累计流量不受影响"
+            hint="保留 1–365 天，逾期自动清理。累计流量保留。"
             helpWidth="max-w-66 min-[408px]:max-w-94"
-            help={
-              <>
-                <p>
-                  默认 <span className="whitespace-nowrap">30 天</span>，能看约一个月的历史。
-                </p>
-                <p>
-                  最近 <span className="whitespace-nowrap">7 天</span>
-                  {"按分钟保存，更早的按小时保存：超过一周的图表上，两者画出来几乎一样，按小时存只占几十分之一的空间。"}
-                </p>
-                <p>
-                  上限 <span className="whitespace-nowrap">365 天</span>。
-                </p>
-              </>
-            }
+            help={<p>默认保留 30 天。最近 7 天按分钟保存，更早的记录按小时汇总。</p>}
           >
             <Input
               type="number"
@@ -119,7 +106,7 @@ export function SettingsTab({ onSaved }: { onSaved: () => void }) {
               placeholder="30"
             />
           </Field>
-          <Field label="站点图标" hint="标签页、书签和手机主屏幕上的图标，选好即生效，换主题也保留">
+          <Field label="站点图标" hint="用于标签页、书签和主屏幕。选择后立即生效。">
             <div className="flex items-center gap-2">
               {!s.favicon && <span className="text-sm text-muted-foreground">默认</span>}
               <div className="flex size-9 shrink-0 items-center justify-center rounded-md border">
@@ -132,9 +119,9 @@ export function SettingsTab({ onSaved }: { onSaved: () => void }) {
                 <Button
                   size="sm"
                   variant="ghost"
-                  onClick={() => saveIcons({ favicon: "", touch_icon: "" }, "已换回主题自带的图标")}
+                  onClick={() => saveIcons({ favicon: "", touch_icon: "" }, "已恢复主题图标")}
                 >
-                  用主题自带的
+                  恢复主题图标
                 </Button>
               )}
               <input
@@ -156,7 +143,7 @@ export function SettingsTab({ onSaved }: { onSaved: () => void }) {
           </Field>
           <Field
             label="时区"
-            hint={`今日流量、到期汇总和通知时间按它算，当前 ${utcOffset(hubOffset)}`}
+            hint={`用于计算今日流量、到期和通知。当前 ${utcOffset(hubOffset)}`}
           >
             <ZoneInput
               zones={zonesOf(s)}
@@ -166,13 +153,13 @@ export function SettingsTab({ onSaved }: { onSaved: () => void }) {
             />
             {unresolvedOf(s).includes(String(s.timezone ?? "")) && (
               <p className="text-xs text-amber-600 dark:text-amber-400">
-                {String(s.timezone)} 在 hub 所在机器上找不到，现按系统时区计算；装上 tzdata 即恢复
+                {String(s.timezone)} 不可用，已按系统时区计算。安装 tzdata 后恢复。
               </p>
             )}
             {offZone && (
               <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-amber-600 dark:text-amber-400">
                 <span>
-                  hub 按 {utcOffset(hubOffset)} 计日期，这台浏览器是 {utcOffset(browserOffset())}
+                  Hub 时区 {utcOffset(hubOffset)}，浏览器时区 {utcOffset(browserOffset())}
                 </span>
                 {here && s.timezone !== here && (
                   <Button size="xs" variant="outline" onClick={() => set("timezone", here)}>
@@ -184,9 +171,9 @@ export function SettingsTab({ onSaved }: { onSaved: () => void }) {
           </Field>
           <Field
             label="GitHub 代理"
-            hint="留空直连，只在 hub 拉不到 GitHub Release 时填"
+            hint="留空直连 GitHub。"
             helpWidth="max-w-58 min-[376px]:max-w-86"
-            help={<p>agent 有签名校验，主题包没有，只填信得过的镜像。</p>}
+            help={<p>主题包未经签名校验，请使用可信代理。</p>}
           >
             <Input
               value={String(s.github_proxy ?? "")}
@@ -203,11 +190,11 @@ export function SettingsTab({ onSaved }: { onSaved: () => void }) {
             onChange={(v) => set("public_page", v ? "on" : "off")}
           />
           <SwitchRow
-            label="我确认源站只对 Cloudflare 或隧道开放"
-            hint="登录通知和限流取访客的真实地址"
+            label="信任 Cloudflare 转发的访客 IP"
+            hint="仅在回源已受保护时开启。用于登录通知和限流。"
             extra={
               <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
-                <span>保存后核对，当前认出你的地址</span>
+                <span>当前访客 IP</span>
                 <code className="rounded-md border bg-muted/50 px-1.5 py-0.5 font-mono text-foreground select-all">
                   {String(s.your_address ?? "未知")}
                 </code>
@@ -216,13 +203,8 @@ export function SettingsTab({ onSaved }: { onSaved: () => void }) {
             helpWidth="max-w-62 min-[392px]:max-w-90 min-[440px]:max-w-104"
             help={
               <>
-                <p>打开前先确认源站只有 Cloudflare 连得上：用隧道，源站不开公网端口；或让 Cloudflare 回源带一个密钥头，反代没带就拒绝。</p>
-                <p>只放行 Cloudflare 的回源地址不够，别人的 Worker 也从那些地址连过来。</p>
-                <p>
-                  不是却打开，别人直连源站自己写 <span className="whitespace-nowrap">CF-Connecting-IP</span> 或{" "}
-                  <span className="whitespace-nowrap">X-Forwarded-For</span>，就能每次换一个地址猜密码，限流形同虚设。
-                </p>
-                <p>别家 CDN 用不上这个开关，在反代上配 realip。</p>
+                <p>仅在使用 Cloudflare Tunnel 或反向代理校验回源密钥时开启。仅允许 Cloudflare 回源 IP 仍有伪造访客 IP 的风险。</p>
+                <p>其他 CDN 请在反向代理中配置真实 IP。</p>
               </>
             }
             checked={cdnOnly}

@@ -34,7 +34,7 @@ export function installCommand(site: string, token: string, seconds: number | un
       ...intervalArg(seconds),
     ].join(" ")
   }
-  return scriptCommand(site, (s) => [`--server ${s}`, `--token ${token}`, ...intervalArg(seconds), ...ifaceArg(iface)])
+  return scriptCommand(site, (s) => [`--server ${s}`, `--token ${token}`, "--manage-upgrades", ...intervalArg(seconds), ...ifaceArg(iface)])
 }
 
 // Left out untouched, as an untouched --iface is: a rerun then keeps what the
@@ -54,7 +54,7 @@ function ifaceArg(iface: string | undefined) {
 // own, so unlike an install command this text is no one's credential and can be
 // sent to every machine as it is.
 export function registerCommand(site: string, key: string, seconds: number | undefined, iface: string | undefined) {
-  return scriptCommand(site, (s) => [`--server ${s}`, `--register ${key}`, ...intervalArg(seconds), ...ifaceArg(iface)])
+  return scriptCommand(site, (s) => [`--server ${s}`, `--register ${key}`, "--manage-upgrades", ...intervalArg(seconds), ...ifaceArg(iface)])
 }
 
 // Carries no token, so it is the same for every node and remains valid after the

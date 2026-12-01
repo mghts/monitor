@@ -52,7 +52,7 @@ function Sessions({ rows, reload }: { rows: Session[]; reload: () => void }) {
       <div>
         <h3 className="text-sm font-medium">登录会话</h3>
         <p className="mt-1 text-xs text-muted-foreground">
-          每次登录一条，14 天后过期。删除后该设备下一次请求就被登出。
+          会话有效期为 14 天。删除后，该设备需重新登录。
         </p>
       </div>
       <div className="divide-y">
@@ -114,10 +114,10 @@ export function Security({ site }: { site: string }) {
         </div>
         {String(s.github_client_id ?? "") !== "" && String(s.github_allowed_users ?? "").trim() === "" && (
           <p className="rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive">
-            白名单为空，GitHub 登录拒绝所有人。填入用户名并保存后生效。
+            允许名单为空，GitHub 登录已停用。
           </p>
         )}
-        <Field label="允许登录的 GitHub 用户名" hint="逗号分隔。留空 = 拒绝所有人，不是放行所有人">
+        <Field label="允许登录的 GitHub 用户名" hint="逗号分隔。留空时禁止 GitHub 登录。">
           <Input value={String(s.github_allowed_users ?? "")} onChange={(e) => set("github_allowed_users", e.target.value)} placeholder="GitHub 用户名" />
         </Field>
         <div>
@@ -143,7 +143,7 @@ export function Security({ site }: { site: string }) {
         <div>
           <h3 className="text-sm font-medium">应急密码</h3>
           <p className="mt-1 text-xs text-muted-foreground">
-            GitHub 不可用时的备用入口。修改后其它设备登录立即失效，当前设备不受影响。
+            用于备用登录。修改后其他设备须重新登录。
           </p>
         </div>
         <Field label="新密码" hint="至少 12 位">

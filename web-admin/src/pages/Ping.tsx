@@ -89,7 +89,7 @@ function PingForm({ task, nodes, onClose, onSaved }: {
                     editing an existing one starts with nothing selected. */}
                 <Input autoFocus={!task.id} maxLength={64} value={form.name ?? ""} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="Cloudflare" />
               </Field>
-              <Field label="目标地址" hint="host:port，每个节点各自 TCP 连接">
+              <Field label="目标地址" hint="格式为 host:port。">
                 <Input maxLength={260} value={form.target ?? ""} onChange={(e) => setForm({ ...form, target: e.target.value })} placeholder="1.1.1.1:443" />
               </Field>
               <Field label="间隔（秒）" hint="5–3600">
@@ -102,7 +102,7 @@ function PingForm({ task, nodes, onClose, onSaved }: {
                 <span className="tnum text-xs text-muted-foreground">已选 {ticked.length} / {nodes.length}</span>
               </div>
               <NodePicker nodes={nodes} chosen={chosen} onPick={pick} />
-              <OptionRow title="新节点自动加入" hint="以后添加的节点自动运行此监控" toggle>
+              <OptionRow title="新节点自动加入" hint="新节点会运行此监控。" toggle>
                 <Switch checked={!!form.auto_join} onCheckedChange={(v) => setForm({ ...form, auto_join: v })} />
               </OptionRow>
             </section>
@@ -340,7 +340,7 @@ export function Ping({ nodes }: { nodes: Node[] }) {
             {tasks.length === 0 && (
               <TableRow>
                 <TableCell colSpan={5} className="py-10 text-center text-sm text-muted-foreground">
-                  还没有延迟监控。每个节点独立 TCP 连接目标端口并上报耗时。
+                  暂无延迟监控
                 </TableCell>
               </TableRow>
             )}

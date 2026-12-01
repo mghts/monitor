@@ -2,7 +2,7 @@
 import assert from "node:assert/strict"
 import { badIfaceName, behind, byName, changes, configFields, configForm, configOverrides, configSections, configValues, currentIface, fits, GIB, gbOf, groupsOf, ifaceChoice, ifaceSpec, inGroup, keepOrder, loopbackOrigin, outdatedAgents, provisioningSite, provisionRefusal, shortAddress, trafficCorrection, upload, CHUNK } from "./api.ts"
 import { addMonths, bytes, clockSeconds, clockTime, hubZoneName, utcOffset, zoneOffset } from "./format.ts"
-import { agentPlatform, installCommand } from "./commands.ts"
+import { agentPlatform, installCommand, registerCommand } from "./commands.ts"
 
 // The same results as the hub's roll-over, which uses chrono's checked_add_months.
 assert.equal(addMonths("2026-11-20", 1), "2026-12-20")
@@ -39,8 +39,14 @@ const agentSite = "https://monitor.example.com:8443"
 assert.equal(agentPlatform("Windows 11 Pro"), "windows")
 assert.equal(agentPlatform("macOS Tahoe 26.5"), "macos")
 assert.equal(agentPlatform("Ubuntu 24.04"), "linux")
+assert.equal(installCommand(agentSite, "token", undefined, undefined),
+  `curl -fsSL ${agentSite}/install.sh | sh -s -- --server ${agentSite} --token token --manage-upgrades`)
 assert.equal(installCommand(agentSite, "token", 15, "eth0"),
-  `curl -fsSL ${agentSite}/install.sh | sh -s -- --server ${agentSite} --token token --interval 15 --iface eth0`)
+  `curl -fsSL ${agentSite}/install.sh | sh -s -- --server ${agentSite} --token token --manage-upgrades --interval 15 --iface eth0`)
+assert.equal(registerCommand(agentSite, "key", undefined, undefined),
+  `curl -fsSL ${agentSite}/install.sh | sh -s -- --server ${agentSite} --register key --manage-upgrades`)
+assert.equal(registerCommand(agentSite, "key", 15, ""),
+  `curl -fsSL ${agentSite}/install.sh | sh -s -- --server ${agentSite} --register key --manage-upgrades --interval 15 --iface ''`)
 assert.equal(installCommand(agentSite, "token", 15, undefined, "macos"),
   `curl -fsSL --proto '=https' --proto-redir '=https' ${agentSite}/install-macos.sh | /bin/sh -s -- --server ${agentSite} --token 'token' --interval 15`)
 assert.equal(installCommand(agentSite, "token", undefined, undefined, "windows"),

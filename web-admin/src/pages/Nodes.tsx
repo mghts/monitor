@@ -473,7 +473,7 @@ export function Nodes({ nodes, refresh, site, refusal }: { nodes: Node[]; refres
             would count the hidden expiry column and add a column of its own. */}
         {!visible.length && (
           <p className="py-10 text-center text-sm text-muted-foreground">
-            {!nodes.length ? "还没有节点，右上角添加" : picked && found.length ? `当前没有${picked.label}的节点` : "没有匹配的节点"}
+            {!nodes.length ? "暂无节点" : picked && found.length ? `暂无${picked.label}节点` : "没有匹配的节点"}
           </p>
         )}
       </Card>
@@ -495,7 +495,7 @@ export function Nodes({ nodes, refresh, site, refusal }: { nodes: Node[]; refres
       {sorting && (
         <ConfirmDialog
           title="按名称重新排序？"
-          description={`全部 ${nodes.length} 台节点将${groupsOf(nodes).length ? "先按分组名、组内再按名称" : "按名称"}重排${groupsOf(nodes).length ? "，未分组的排在最后" : ""}。当前的顺序会被替换，公开页同步变化；排序后 15 秒内可在提示里撤销。`}
+          description={`将${groupsOf(nodes).length ? "按分组名、组内按节点名称排序，未分组节点排在最后" : "按名称排序"}。公开页同步更新，15 秒内可撤销。`}
           confirmLabel="排序"
           onClose={() => setSorting(false)}
           onConfirm={sortByName}
@@ -540,7 +540,7 @@ export function Nodes({ nodes, refresh, site, refusal }: { nodes: Node[]; refres
               </div>
               <Command>{uninstall}</Command>
               <p className="text-xs text-muted-foreground">
-                在这台机器上以 root 执行，停止 agent，删除二进制、env 文件和服务文件。
+                在目标节点以 root 执行，停止 Agent 并卸载服务和本地配置。
               </p>
             </div>
           )}

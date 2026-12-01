@@ -95,12 +95,12 @@ export function GroupDialog({ nodes, onClose, onSaved }: { nodes: Node[]; onClos
         <DialogHeader>
           <DialogTitle>设置分组</DialogTitle>
           <DialogDescription className="leading-relaxed">
-            勾选节点，设为同一个分组。改名或解散：先筛选出这个分组、全选，再填新名字或清空。
+            将所选节点移到同一分组，留空则取消分组。
           </DialogDescription>
         </DialogHeader>
         <form noValidate className="contents" onSubmit={(e) => { e.preventDefault(); save() }}>
           <div className="space-y-4">
-            <Field label="分组名" hint="公开页可见，最多 13 字；留空为移出分组">
+            <Field label="分组名" hint="公开页可见，最多 13 字。">
               <GroupInput nodes={nodes} value={name} onChange={setName} />
             </Field>
             <NodePicker nodes={nodes} chosen={chosen} onPick={pick} />
@@ -381,7 +381,7 @@ export function NodeForm({ node, nodes, onClose, onSaved }: {
                     <Field label="名称">
                       <Input aria-label="名称" maxLength={64} value={form.name} onChange={(e) => set("name", e.target.value)} />
                     </Field>
-                    <Field label="分组" help="分组会在公开页显示。留空时节点不分组。">
+                    <Field label="分组" help="分组名在公开页显示。">
                       <GroupInput nodes={nodes} value={form.group ?? ""} onChange={(v) => set("group", v)} />
                     </Field>
                     <Field label="公开备注">
@@ -402,7 +402,7 @@ export function NodeForm({ node, nodes, onClose, onSaved }: {
                     <OptionRow title="公开显示" hint="关闭后只在管理后台可见" toggle>
                       <Switch checked={form.public} onCheckedChange={(v) => set("public", v)} />
                     </OptionRow>
-                    <OptionRow title="离线通知" hint="掉线超过宽限期、恢复时各推一条" toggle>
+                    <OptionRow title="离线通知" hint="离线超过宽限期和恢复上线时发送通知。" toggle>
                       <Switch checked={!!form.notify} onCheckedChange={(v) => set("notify", v)} />
                     </OptionRow>
                   </div>
@@ -422,13 +422,7 @@ export function NodeForm({ node, nodes, onClose, onSaved }: {
                       helpWidth="max-w-72"
                       help={
                         <>
-                          <p>填两个字母的国家或地区代码，大小写都行；留空按地址自动识别。</p>
-                          <p>
-                            例如：
-                            {["中国 CN", "中国香港 HK", "日本 JP", "新加坡 SG", "美国 US", "德国 DE"].map((c, i) => (
-                              <span key={c}>{i > 0 && "、"}<span className="whitespace-nowrap">{c}</span></span>
-                            ))}
-                          </p>
+                          <p>填两个字母的国家或地区代码，例如 CN、HK、JP。留空自动识别。</p>
                         </>
                       }
                     >
@@ -442,7 +436,7 @@ export function NodeForm({ node, nodes, onClose, onSaved }: {
                     </Field>
                   </div>
                   <p className="text-xs leading-relaxed text-muted-foreground">
-                    留空为自动；手填的值会一直显示，IP 变了要自己改。
+                    留空自动识别。手动填写的地址和地区不会随节点 IP 更新。
                   </p>
                 </NodeFormSection>
               </Tabs.Content>
@@ -462,7 +456,7 @@ export function NodeForm({ node, nodes, onClose, onSaved }: {
                         </SelectContent>
                       </Select>
                     </Field>
-                    <Field label="商家计量" hint="照商家后台的算法选，本页的 GB 与这台节点的流量显示都按它换算" className="col-span-2">
+                    <Field label="商家计量" hint="流量额度和用量使用相同进制。" className="col-span-2">
                       <Segments
                         label="商家计量"
                         options={[
@@ -477,7 +471,7 @@ export function NodeForm({ node, nodes, onClose, onSaved }: {
                 </NodeFormSection>
                 <NodeFormSection title="重置规则">
                   <div className="grid gap-4 sm:grid-cols-2">
-                    <Field label="每月重置" hint="按商家时区，可精确到秒；改后本月重算">
+                    <Field label="每月重置" hint="按商家时区重置。修改后重算本月流量。">
                       <div className="flex items-center gap-2">
                         <Input
                           type="number"
@@ -523,7 +517,7 @@ export function NodeForm({ node, nodes, onClose, onSaved }: {
                     <ChevronDown aria-hidden className="size-4 shrink-0 text-muted-foreground transition-transform group-open:rotate-180" />
                   </summary>
                   <div className="space-y-3 border-t p-4 sm:px-5">
-                    <p className="text-xs leading-relaxed text-muted-foreground">按 GB 填入需要校正的值，未修改的计数器继续正常累计。</p>
+                    <p className="text-xs leading-relaxed text-muted-foreground">只填写需要校正的计数，单位为 GB。</p>
                     <div className="grid grid-cols-2 gap-4">
                       {TRAFFIC_FIELDS.map(([key, label]) => (
                         <Field key={key} label={`${label} (GB)`}>
@@ -560,7 +554,7 @@ export function NodeForm({ node, nodes, onClose, onSaved }: {
                       helpWidth="max-w-72"
                       help={
                         <>
-                          <p>填三个字母的货币代码，大小写都行。</p>
+                          <p>填写三字母货币代码。</p>
                           <p>
                             例如：
                             {["美元 USD", "人民币 CNY", "港币 HKD", "新台币 TWD", "欧元 EUR", "日元 JPY"].map((c, i) => (
@@ -618,7 +612,7 @@ export function NodeForm({ node, nodes, onClose, onSaved }: {
                         variant="outline"
                         size="xs"
                         className="-my-1"
-                        title="提前续费后点这里，到期时间往后加一个付款周期，保存后生效"
+                        title="到期日延后一个付款周期，保存后生效。"
                         onClick={() => {
                           set("expires_at", addMonths(form.expires_at!, length))
                           setRenewals((n) => n + 1)

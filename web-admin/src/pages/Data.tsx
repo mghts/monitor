@@ -115,7 +115,7 @@ export function Data() {
         <div>
           <h3 className="text-sm font-medium">回收空间</h3>
           <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-            清掉超出保留天数的历史，再重建数据库文件把空出来的页还给磁盘（SQLite 的 VACUUM）。重建期间需要约为数据库两倍的空闲磁盘，过程中面板和上报会短暂变慢。
+            清理过期历史后重建数据库。需要约两倍数据库大小的空闲空间，期间面板和上报可能变慢。
           </p>
         </div>
         <div>
@@ -129,9 +129,9 @@ export function Data() {
         <div>
           <h3 className="text-sm font-medium">备份</h3>
           <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-            导出的是整个数据库，含节点凭证与登录密码哈希，请当作密钥保管。恢复会用备份文件整体覆盖当前数据，当前节点、设置、历史全部作废，其它设备需要重新登录。
+            备份含节点凭证和密码哈希，请妥善保管。恢复会覆盖当前数据库，其他设备须重新登录。
             <br />
-            请用这里导出的文件恢复：直接复制 <code>monitor.db</code> 会丢掉预写日志里还没落盘的那部分。
+            请使用导出的备份恢复。直接复制 <code>monitor.db</code> 可能漏掉最近写入的数据。
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
@@ -171,7 +171,7 @@ export function Data() {
       {pending && (
         <ConfirmDialog
           title="用备份覆盖当前数据？"
-          description={`将用 ${pending.name}（${bytes(pending.size)}）整体替换当前数据库。当前的节点、设置和历史全部丢失，且无法撤销。`}
+          description={`将用 ${pending.name}（${bytes(pending.size)}）覆盖当前节点、设置和历史记录。此操作无法撤销。`}
           confirmLabel={busy !== "restore" ? "确认恢复" : applying ? "正在校验并恢复…" : `已上传 ${bytes(sent)} / ${bytes(pending.size)}`}
           busy={!!busy}
           locked={applying}

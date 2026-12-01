@@ -1,4 +1,4 @@
-//! Administrator-initiated rolling updates for nodes with the local updater enabled.
+//! Administrator-initiated updates for nodes with the local updater enabled.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::MutexGuard;
@@ -18,7 +18,6 @@ use crate::{App, Shared, AGENT_REPO, AGENT_SIGNING_KEY, MAX_AGENT_BINARY};
 
 const POLL_LIFETIME: Duration = Duration::from_secs(90);
 const NODE_DEADLINE: Duration = Duration::from_secs(180);
-const BATCH_SIZE: usize = 4;
 const LINUX_TARGETS: &[&str] = &["x86_64", "aarch64"];
 static STAGING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
@@ -46,6 +45,7 @@ struct Job {
     version: String,
     nodes: Vec<Target>,
     paused: bool,
+    offer_deadline: Instant,
     packages: HashMap<&'static str, Bytes>,
 }
 
@@ -85,28 +85,39 @@ impl Phase {
 }
 
 impl Job {
-    fn reserve(&mut self, now: Instant) {
+    fn expire(&mut self, now: Instant) {
+        let offers_expired = !self.paused && now >= self.offer_deadline;
         for target in &mut self.nodes {
-            if matches!(target.state, Phase::Active(until) if until <= now) {
-                target.state = Phase::Failed;
-                self.paused = true;
-            }
+            target.state = match target.state {
+                Phase::Waiting if offers_expired => Phase::Failed,
+                Phase::Active(until) if until <= now => Phase::Failed,
+                state => state,
+            };
         }
-        if self.paused || self.in_flight() {
-            return;
-        }
-        let limit = if self.nodes.iter().any(|node| node.state == Phase::Complete) { BATCH_SIZE } else { 1 };
-        for target in self.nodes.iter_mut().filter(|node| node.state == Phase::Waiting).take(limit) {
-            target.state = Phase::Active(now + NODE_DEADLINE);
-        }
-    }
-
-    fn in_flight(&self) -> bool {
-        self.nodes.iter().any(|node| matches!(node.state, Phase::Active(_)))
     }
 
     fn running(&self) -> bool {
-        self.in_flight() || (!self.paused && self.nodes.iter().any(|node| node.state == Phase::Waiting))
+        self.nodes.iter().any(|node| match node.state {
+            Phase::Active(_) => true,
+            Phase::Waiting => !self.paused,
+            Phase::Complete | Phase::Failed => false,
+        })
+    }
+
+    fn claim(&mut self, node: i64, desktop: Option<&'static str>, now: Instant) -> bool {
+        let Some(target) =
+            self.nodes.iter_mut().find(|target| target.id == node && target.desktop == desktop)
+        else {
+            return false;
+        };
+        match target.state {
+            Phase::Waiting if !self.paused && now < self.offer_deadline => {
+                target.state = Phase::Active(now + NODE_DEADLINE);
+                true
+            }
+            Phase::Active(_) => true,
+            _ => false,
+        }
     }
 
     fn assigned(&self, node: i64) -> Option<&Target> {
@@ -118,8 +129,14 @@ impl Job {
             self.nodes.iter_mut().find(|t| t.id == node && matches!(t.state, Phase::Active(_)))
         {
             target.state = if updated { Phase::Complete } else { Phase::Failed };
-            self.paused |= !updated;
+            if !updated {
+                self.pause();
+            }
         }
+    }
+
+    fn pause(&mut self) {
+        self.paused |= self.nodes.iter().any(|node| node.state == Phase::Waiting);
     }
 }
 
@@ -128,7 +145,7 @@ impl Controller {
         let now = Instant::now();
         self.seen.retain(|_, poll| now.duration_since(poll.at) < POLL_LIFETIME);
         if let Some(job) = &mut self.job {
-            job.reserve(now);
+            job.expire(now);
         }
     }
 
@@ -242,14 +259,16 @@ fn record_poll(app: &App, headers: &HeaderMap, current: String, desktop: Option<
         return StatusCode::BAD_REQUEST.into_response();
     }
     let mut state = controller(app);
-    state.seen.insert(node, Poll { version: current.clone(), desktop, at: Instant::now() });
+    let now = Instant::now();
+    state.seen.insert(node, Poll { version: current.clone(), desktop, at: now });
     let offer = state.job.as_mut().and_then(|job| {
-        if job.assigned(node)?.desktop != desktop {
+        if !job.claim(node, desktop, now) {
             return None;
         }
-        if current == job.version && reports_version(app, node, &job.version) {
-            job.finish(node, true);
-            job.reserve(Instant::now());
+        if current == job.version {
+            if reports_version(app, node, &job.version) {
+                job.finish(node, true);
+            }
             return None;
         }
         Some(Offer { id: job.id, version: &job.version })
@@ -392,9 +411,14 @@ pub(crate) async fn start(_: Admin, State(app): State<Shared>, Json(query): Json
     }
     let id = (chrono::Utc::now().timestamp_millis() as u64).max(state.last_id + 1);
     state.last_id = id;
-    let mut job = Job { id, version: query.version, nodes, paused: false, packages };
-    job.reserve(Instant::now());
-    state.job = Some(job);
+    state.job = Some(Job {
+        id,
+        version: query.version,
+        nodes,
+        paused: false,
+        offer_deadline: Instant::now() + NODE_DEADLINE,
+        packages,
+    });
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -412,7 +436,7 @@ fn checked_targets(app: &App, state: &Controller, target: &str) -> Result<Vec<Ta
 
 pub(crate) async fn pause(_: Admin, State(app): State<Shared>) -> Response {
     if let Some(job) = controller(&app).job.as_mut() {
-        job.paused = true;
+        job.pause();
     }
     StatusCode::NO_CONTENT.into_response()
 }
@@ -421,7 +445,7 @@ pub(crate) async fn pause(_: Admin, State(app): State<Shared>) -> Response {
 mod tests {
     use super::*;
 
-    fn batch() -> Job {
+    fn batch(now: Instant) -> Job {
         Job {
             id: 1,
             version: "1.3.0".to_owned(),
@@ -429,48 +453,63 @@ mod tests {
                 .map(|id| Target { id, name: format!("node {id}"), state: Phase::Waiting, desktop: None })
                 .collect(),
             paused: false,
+            offer_deadline: now + NODE_DEADLINE,
             packages: HashMap::new(),
         }
     }
 
     #[test]
-    fn a_successful_canary_releases_one_batch_and_a_failure_holds_the_remainder() {
+    fn all_nodes_can_claim_the_upgrade_before_any_node_finishes() {
         let now = Instant::now();
-        let mut job = batch();
-        job.reserve(now);
-        assert!(job.assigned(1).is_some());
-        assert!(job.assigned(2).is_none());
-        job.finish(1, true);
-        job.reserve(now);
-        for id in 2..=5 {
+        let mut job = batch(now);
+        for id in (1..=7).rev() {
+            assert!(job.claim(id, None, now));
             assert!(job.assigned(id).is_some());
         }
-        job.finish(2, false);
-        for id in 3..=5 {
-            job.finish(id, true);
-        }
-        job.reserve(now);
-        assert!(job.paused && !job.running());
-        assert!(job.assigned(6).is_none());
+        assert!(job.running());
+        job.finish(7, false);
+        assert!(!job.paused && job.running());
     }
 
     #[test]
-    fn a_missing_canary_times_out_without_releasing_the_remainder() {
+    fn a_failure_pauses_unclaimed_nodes_and_allows_active_nodes_to_finish() {
         let now = Instant::now();
-        let mut job = batch();
-        job.reserve(now);
-        job.reserve(now + NODE_DEADLINE);
-        assert!(job.assigned(2).is_none());
+        let mut job = batch(now);
+        assert!(job.claim(1, None, now));
+        assert!(job.claim(2, None, now));
+        job.finish(1, false);
+        assert!(job.paused && job.running());
+        assert!(!job.claim(3, None, now));
+        assert!(job.claim(2, None, now));
+        job.finish(2, true);
+        assert!(job.paused && !job.running());
+        job.expire(now + NODE_DEADLINE);
+        assert_eq!(job.nodes[2].state, Phase::Waiting);
+    }
+
+    #[test]
+    fn the_offer_window_and_a_claimed_nodes_timeout_are_independent() {
+        let now = Instant::now();
+        let poll = now + Duration::from_secs(15);
+        let mut job = batch(now);
+        assert!(job.claim(1, None, poll));
+        job.expire(now + NODE_DEADLINE);
+        assert!(job.assigned(1).is_some());
+        assert_eq!(job.nodes[1].state, Phase::Failed);
+        assert!(job.running());
+        assert!(job.claim(1, None, now + NODE_DEADLINE));
+        job.expire(poll + NODE_DEADLINE);
         assert_eq!(job.nodes[0].state, Phase::Failed);
+        assert!(!job.running());
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn packages_are_only_available_to_the_authenticated_node_in_the_current_batch() {
+    async fn polling_grants_only_the_authenticated_nodes_own_package() {
         let app = Shared::new(App::for_test(crate::db::Db::open(":memory:").unwrap()));
         let node = crate::db::Node::default();
         let first = app.db.create_node(&node, "first").unwrap();
         let second = app.db.create_node(&node, "second").unwrap();
-        let mut job = batch();
+        let mut job = batch(Instant::now());
         job.nodes[0].id = first;
         job.nodes[1].id = second;
         job.packages.insert("x86_64", Bytes::from_static(b"linux package"));
@@ -486,20 +525,27 @@ mod tests {
         };
         let anonymous = download(State(app.clone()), HeaderMap::new(), path()).await;
         assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
-        let waiting = download(State(app.clone()), auth("second"), path()).await;
+        let linux_path = || Path(("x86_64".to_owned(), 1));
+        let waiting = download(State(app.clone()), auth("second"), linux_path()).await;
         assert_eq!(waiting.status(), StatusCode::NOT_FOUND);
-        let wrong_target = download(State(app.clone()), auth("first"), Path(("x86_64".into(), 1))).await;
+        let desktop = poll_desktop(
+            State(app.clone()),
+            auth("first"),
+            Query(DesktopPollQuery { version: "1.2.0".into(), target: "aarch64-apple-darwin".into() }),
+        )
+        .await;
+        let body = axum::body::to_bytes(desktop.into_body(), 1024).await.unwrap();
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap()["upgrade"]["id"], 1);
+        let wrong_target = download(State(app.clone()), auth("first"), linux_path()).await;
         assert_eq!(wrong_target.status(), StatusCode::NOT_FOUND);
         let selected = download(State(app.clone()), auth("first"), path()).await;
         assert_eq!(selected.status(), StatusCode::OK);
         assert_eq!(axum::body::to_bytes(selected.into_body(), 1024).await.unwrap(), "fixture package");
-        {
-            let mut state = controller(&app);
-            let job = state.job.as_mut().unwrap();
-            job.finish(first, true);
-            job.reserve(Instant::now());
-        }
-        let old_linux = download(State(app), auth("second"), Path(("x86_64".into(), 1))).await;
+        let linux =
+            poll(State(app.clone()), auth("second"), Query(VersionQuery { version: "1.2.0".into() })).await;
+        let body = axum::body::to_bytes(linux.into_body(), 1024).await.unwrap();
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap()["upgrade"]["id"], 1);
+        let old_linux = download(State(app), auth("second"), linux_path()).await;
         assert_eq!(old_linux.status(), StatusCode::OK);
         assert_eq!(axum::body::to_bytes(old_linux.into_body(), 1024).await.unwrap(), "linux package");
     }

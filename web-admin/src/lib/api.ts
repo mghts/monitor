@@ -437,8 +437,8 @@ async function failure(res: Response): Promise<ApiError> {
   return new ApiError(
     res.status,
     res.status >= 500
-      ? `hub 没有正常响应（HTTP ${res.status}），检查 hub 是否在运行、反向代理是否指向它`
-      : `请求被拦截（HTTP ${res.status}），不是 hub 的回复，检查反向代理或 CDN 的设置`,
+      ? `Hub 响应异常（HTTP ${res.status}）。请检查服务和反向代理。`
+      : `请求失败（HTTP ${res.status}）。请检查反向代理或 CDN。`,
   )
 }
 
@@ -449,7 +449,7 @@ async function send(url: string, init?: RequestInit): Promise<Response> {
   } catch (e) {
     // An abort was asked for, and the caller tells it apart by name.
     if ((e as Error).name === "AbortError") throw e
-    throw new ApiError(0, "连不上 hub，检查网络后重试")
+    throw new ApiError(0, "无法连接 Hub，请检查网络。")
   }
 }
 
@@ -458,7 +458,7 @@ async function json<T>(res: Response): Promise<T> {
   try {
     return await res.json()
   } catch {
-    throw new ApiError(res.status, "收到的不是 hub 的回复，检查反向代理是否把 /api 转给了 hub")
+    throw new ApiError(res.status, "Hub 响应格式错误，请检查 /api 的代理配置。")
   }
 }
 

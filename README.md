@@ -70,7 +70,7 @@ Windows 和 macOS 目前采用前台启动，升级时停止 Hub、备份数据�
 
 ## 从后台批量升级 Agent
 
-Hub v1.6.0 和 Linux Agent v1.3.0 起支持后台批量升级。首次安装可加入 `--manage-upgrades`，已安装的 Linux 节点可用以下命令启用。需以 root 执行安装器，安装后的监督进程和 Agent 均以 `monitor-agent` 用户运行。
+面板生成的 Linux 单台和批量安装命令默认带 `--manage-upgrades`。已安装但尚未启用后台升级的 Linux 节点可重跑该节点的安装命令，或以 root 执行以下命令。安装后的监督进程和 Agent 均以 `monitor-agent` 用户运行。
 
 ```sh
 curl -fsSL https://你的-Hub-域名/install.sh | sudo sh -s -- --upgrade --manage-upgrades
@@ -78,6 +78,6 @@ curl -fsSL https://你的-Hub-域名/install.sh | sudo sh -s -- --upgrade --mana
 
 macOS 和 Windows 从 Hub v1.8.0 和 Agent v1.5.0 起支持后台升级。已有桌面节点在「节点」页打开原节点的安装弹窗，选对应系统，在原用户账号下重跑一次安装命令。安装器沿用原节点凭证和上报间隔。
 
-「更新」页显示可后台升级的在线节点数，点击「一键升级」开始。第一台重新上报后，每批最多升级四台。节点在本机验签，新版未上报时恢复上一版。任一节点失败或超时会暂停后续批次。离线节点可等上线后再发起，Hub 重启后可重新发起未完成的批次。
+「更新」页显示可后台升级的在线节点数。点击「一键升级」后，符合条件的节点在下一次轮询时领取任务并行升级。节点在本机验签，新版未上报时恢复上一版。手动暂停或收到失败报告时，Hub 暂停向尚未领取任务的节点发放任务，已经开始的节点继续处理。离线节点可等上线后再发起，Hub 重启后可重新发起未完成的升级。
 
 Linux 节点手动重装时可用 `--no-manage-upgrades` 关闭后台升级。

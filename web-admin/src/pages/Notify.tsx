@@ -43,7 +43,7 @@ function TemplatePreview({ template, site, json = false }: { template: string; s
     } catch {
       return (
         <p className="rounded-md bg-destructive/10 px-3 py-2 text-xs text-destructive">
-          代入后不是合法 JSON，保存会被拒绝。占位符要写在引号里，例如 "text": "{"{{title}}"}"
+          模板生成的 JSON 有误。请将占位符放在引号内，例如 "text": "{"{{title}}"}"
         </p>
       )
     }
@@ -124,7 +124,7 @@ function OfflineNodes({ nodes, refresh }: { nodes: Node[]; refresh: () => void }
       <div>
         <h3 className="text-sm font-medium">离线通知</h3>
         <p className="mt-1 text-xs text-muted-foreground">
-          按节点打开，默认关。已打开 {nodes.filter((n) => n.notify).length} / {nodes.length} 台
+          已启用 {nodes.filter((n) => n.notify).length} / {nodes.length} 台
           {pending.length > 0 && <span className="text-foreground">，待保存：{pending.join("、")}</span>}
         </p>
       </div>
@@ -167,7 +167,7 @@ export function Notify({ nodes, refresh }: { nodes: Node[]; refresh: () => void 
           <div className="min-w-0 flex-1">
             <h3 className="text-sm font-medium">通知渠道</h3>
             <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-              Telegram 和 Webhook 配了哪个就发哪个，也可以同时用。离线通知在下方按节点打开；流量和到期提醒对填了额度、到期日的节点生效。
+              Telegram 和 Webhook 可同时启用。离线通知按节点开启。流量和到期提醒需设置额度或到期日。
             </p>
           </div>
           <Button size="sm" variant="secondary" disabled={testing} onClick={test}>
@@ -264,13 +264,13 @@ export function Notify({ nodes, refresh }: { nodes: Node[]; refresh: () => void 
       <Card className="gap-4 p-5">
         <h3 className="text-sm font-medium">事件</h3>
         <div className="grid gap-4 sm:grid-cols-3">
-          <Field label="离线宽限期（分钟）" hint="断开超过这么久才算离线，1–30">
+          <Field label="离线宽限期（分钟）" hint="持续离线达到此时间后通知，范围 1–30 分钟。">
             <Input type="number" min={1} max={30} value={text("notify_grace")} onChange={(e) => set("notify_grace", e.target.value)} />
           </Field>
           <Field label="流量提醒（%）" hint="本期用量达到该比例和 100% 时各提醒一次，0 关闭">
             <Input type="number" min={0} max={100} value={text("notify_traffic")} onChange={(e) => set("notify_traffic", e.target.value)} />
           </Field>
-          <Field label="到期提醒（天）" hint="每天 9 点汇总这么多天内到期的节点，自动续期时也提醒，0 关闭">
+          <Field label="到期提醒（天）" hint="每天 9 点汇总即将到期的节点，自动续期时也发送通知。填 0 关闭。">
             <Input type="number" min={0} max={365} value={text("notify_expiry")} onChange={(e) => set("notify_expiry", e.target.value)} />
           </Field>
         </div>

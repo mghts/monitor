@@ -92,10 +92,8 @@ export function RegisterDialog({ site, reg, onClose }: {
           <DialogTitle>批量添加</DialogTitle>
         </DialogHeader>
         <div className="space-y-5">
-          {/* One string: JSX turns a line break inside CJK text into a visible space. */}
           <p className="text-sm text-muted-foreground">
-            {"开一个一小时的注册窗口。期间这条命令在任意 Linux 机器上跑一次，那台机器就会自己出现在列表里，" +
-              "名字默认是「节点 N」（N 是节点编号）。命令里没有任何一台机器的凭证，可以同时发给多台机器。"}
+            注册窗口开放 1 小时。在多台 Linux 机器上执行同一条命令，即可添加节点。
           </p>
           <section className="space-y-3">
             <h3 className="text-sm font-medium">安装选项</h3>
@@ -110,17 +108,17 @@ export function RegisterDialog({ site, reg, onClose }: {
               </Command>
               {/* Per machine, so it cannot be part of the one command. */}
               <p className="text-xs leading-relaxed text-muted-foreground">
-                要给某台单独起名，在它执行的命令末尾加 <code>--name 名字</code>，只对新建的节点生效。
+                命令末尾可加 <code>--name 名字</code> 为新节点命名。
                 <a
                   className="ml-1 underline underline-offset-2 hover:text-foreground"
-                  href="https://monitor-document.pages.dev/install/batch"
+                  href="https://monitor-document.pages.dev/install/agent#批量安装"
                   target="_blank"
                   rel="noreferrer"
                 >
-                  批量执行的做法
+                  批量安装说明
                 </a>
               </p>
-              <OptionRow title={`窗口 ${clock} 后自动关闭`} hint="到点自动失效，装完了也可以现在就关">
+              <OptionRow title={`窗口 ${clock} 后关闭`}>
                 <Button variant="outline" size="sm" onClick={reg.close}>立即关闭</Button>
               </OptionRow>
             </section>
@@ -154,9 +152,9 @@ function IntervalOption({ option, batch = false }: { option: ReturnType<typeof u
   return (
     <OptionRow
       title="上报间隔"
-      hint={batch ? "1–3600 秒，默认 1 秒。这一批机器都按这个间隔上报，机器多时可以调大" : (
+      hint={batch ? "本批节点共用此间隔，范围 1–3600 秒。" : (
         <>
-          1–3600 秒，默认 1 秒。不改动时沿用机器上原有的间隔
+          1–3600 秒，默认 1 秒。留空沿用原设置。
           {option.current && <span className="mt-0.5 block">当前：{option.current} 秒</span>}
         </>
       )}
@@ -212,8 +210,8 @@ function IfaceOption({ option, batch = false }: { option: ReturnType<typeof useI
     </Field>
   )
   const hint = on
-    ? batch ? "每台机器都按这里的设置统计" : "覆盖这台机器原有的设置"
-    : batch ? "关闭时各台机器沿用原有设置，新机器按默认规则" : "关闭时沿用机器上原有的设置，转发流量的机器才需要指定"
+    ? batch ? "应用于本批所有节点。" : "覆盖该节点的网卡设置。"
+    : batch ? "关闭时保留原设置，新节点使用默认规则。" : "关闭时保留原设置。"
   return (
     <OptionRow
       title="指定统计的网卡"
@@ -228,7 +226,7 @@ function IfaceOption({ option, batch = false }: { option: ReturnType<typeof useI
           <p className={`text-xs leading-relaxed ${bad ? "text-destructive" : "text-muted-foreground"}`}>
             {bad
               ? `「${bad.name}」不是有效的网卡名：写完整的名字，多个用逗号分隔`
-              : "写完整的网卡名，多个用逗号分隔。两项都留空即恢复默认规则。"}
+              : "多个网卡名用逗号分隔。两项留空恢复默认规则。"}
           </p>
         </div>
       )}
@@ -316,15 +314,15 @@ export function InstallDialog({ node, site, onClose, onRotated }: {
             <h3 className="text-sm font-medium">安装命令</h3>
             {native && (
               <p className="text-xs leading-relaxed text-muted-foreground">
-                {platform === "windows" ? "在节点的 PowerShell 中粘贴执行。" : "在节点的终端中粘贴执行，无需 sudo。"}
-                Agent 会自动下载安装，并在当前用户登录时后台启动。
+                {platform === "windows" ? "在 Windows PowerShell 中执行。" : "在当前用户的终端执行，无需 sudo。"}
+                Agent 会在该用户登录时启动。
               </p>
             )}
             <Command className={`max-h-40 min-h-24 ${command ? "" : "text-muted-foreground"}`}>
               {command || placeholder}
             </Command>
           </section>
-          <OptionRow title="换发凭证" hint="旧凭证立即作废，agent 掉线，需用新命令重装">
+          <OptionRow title="换发凭证" hint="旧凭证作废，节点需重新接入。">
             <Button variant="outline" size="sm" disabled={rotating} onClick={() => setConfirmRotate(true)}>
               换发
             </Button>
@@ -340,7 +338,7 @@ export function InstallDialog({ node, site, onClose, onRotated }: {
       {confirmRotate && (
         <ConfirmDialog
           title={`给「${node.name}」换发凭证？`}
-          description="旧凭证立即作废，agent 掉线，必须用新命令重装。仅在凭证可能泄露时使用。"
+          description="旧凭证立即失效。请用新命令重装 Agent，节点才会恢复上报。"
           confirmLabel="换发凭证"
           busy={rotating}
           onClose={() => setConfirmRotate(false)}

@@ -504,16 +504,16 @@ pub fn install<R: Read>(themes: &Path, archive: R, expect: Option<&str>) -> Resu
 /// The answer to any archive that cannot be read to the end: a download cut
 /// short, which is how a partial `theme.tar.gz` fails, or a gzip stream that is
 /// corrupt or holds no tar.
-const DAMAGED: &str = "主题包损坏或不完整（可能没下载完），重新下载 theme.tar.gz 再试";
+const DAMAGED: &str = "主题包损坏或不完整，请重新下载 theme.tar.gz";
 
 /// The answer to an archive whose entries cannot all be written: a file and a
 /// directory under one name, or a name the filesystem refuses.
-const TANGLED: &str = "主题包里有同名的文件和目录，或者文件名过长，包本身有问题，请联系主题作者";
+const TANGLED: &str = "主题包内有同名文件和目录，或文件名过长";
 
 /// The answer to a file that is not gzip at all, most often the release's
 /// Source code zip. Reported as [`DAMAGED`], it would direct the reader to
 /// download the same wrong file again.
-const NOT_GZIP: &str = "选的不是主题包：到主题仓库的 Releases 下载 theme.tar.gz，不要选 Source code";
+const NOT_GZIP: &str = "无法读取主题包，请上传 Releases 中的 theme.tar.gz";
 
 /// The first two bytes of every gzip stream.
 pub const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
@@ -560,7 +560,7 @@ fn unpack<R: Read>(archive: R, into: &Path) -> Result<()> {
     }
     entries?;
     if tail != 0 {
-        refuse!("主题包在 tar 结尾之后还有超过 1 MiB 的数据，包本身有问题，请联系主题作者");
+        refuse!("主题包末尾的额外数据超过 1 MiB");
     }
     Ok(())
 }
@@ -632,7 +632,7 @@ fn publish(themes: &Path, staging: &Path, expect: Option<&str>) -> Result<Theme>
     // Source code (tar.gz) is gzip'd too, and nests everything one directory
     // down, so it fails here rather than at the magic bytes.
     let Some(manifest) = read_inside(staging, "theme.json") else {
-        refuse!("主题包里没有 theme.json，下载的若是 Source code，换成 Releases 里的 theme.tar.gz")
+        refuse!("主题包缺少 theme.json。若下载的是 Source code，请改用 Releases 中的 theme.tar.gz")
     };
     if manifest.len() > 64 * 1024 {
         refuse!("theme.json 过大");
@@ -1031,7 +1031,7 @@ mod tests {
         let Err(e) = install(&base, &gz.finish().unwrap()[..], None) else {
             panic!("an oversized tail installed")
         };
-        assert!(e.to_string().contains("tar 结尾之后"), "{e:#}");
+        assert!(e.to_string().contains("末尾的额外数据超过 1 MiB"), "{e:#}");
         // A GNU long-name header declaring 400 MiB, which tar reads into memory
         // before any entry is seen: stopped at the stream budget.
         let mut header = [0u8; 512];
