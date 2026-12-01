@@ -71,6 +71,9 @@ pub struct Theme {
     /// ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<serde_json::Value>,
+    /// Optional preset for the panel's settings dialog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_palette: Option<serde_json::Value>,
     #[serde(default)]
     pub selected: bool,
     /// Set only for the copy embedded in the binary. Never read from a manifest:

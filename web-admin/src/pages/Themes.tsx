@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useId, useRef, useState } from "react"
 import { Download, Palette, RefreshCw, SlidersHorizontal, Trash2, Upload } from "lucide-react"
 import { toast } from "sonner"
 
@@ -10,7 +10,7 @@ import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Switch } from "@/components/ui/switch"
 
-import { ConfirmDialog, Field, Help, OptionRow, TEXT_BOX } from "@/components/common"
+import { ConfirmDialog, Help, TEXT_BOX } from "@/components/common"
 import { api, type ConfigField, configFields, configForm, configOverrides, configSections, configValues, fits, upload } from "@/lib/api"
 
 type Theme = {
@@ -26,6 +26,7 @@ type Theme = {
   builtin: boolean
   // theme.json 里声明的设置表单，原样转过来，由 configFields 挑出能画的字段。
   config?: unknown
+  settings_palette?: unknown
   // 主题包是否带 preview.png，由 hub 告知，卡片的高度一次排定，不因图片晚到而改变。
   preview: boolean
 }
@@ -33,8 +34,7 @@ type Theme = {
 // 主题在 theme.json 里声明的设置。hub 只存与默认值不同的项，其余由主题用自己的默认值补上，
 // 所以主题作者日后改了某个默认值，没动过这一项的站点会跟着变。
 //
-// 字段不多时是一列；多了改成宽对话框：按分组标题分节，左侧切换，右侧两列，
-// 否则几十项排成一条细长的列表。有改动的节在导航上带一个点。
+// 长表单按分组切换，短表单直接列出各项。保存规则与原有主题兼容。
 function ThemeSettings({ theme, saved, onClose }: {
   theme: Theme
   saved: Record<string, unknown>
@@ -43,8 +43,9 @@ function ThemeSettings({ theme, saved, onClose }: {
   const form = configForm(theme.config)
   const fields = form.filter((entry): entry is ConfigField => entry.type !== "title")
   const sections = configSections(form)
-  const large = fields.length > 6
-  const paged = large && sections.length > 1
+  const paged = fields.length > 6 && sections.length > 1
+  const palette = theme.settings_palette === "neutral" ? "neutral" : undefined
+  const title = useRef<HTMLHeadingElement>(null)
   const [current, setCurrent] = useState(0)
   const [values, setValues] = useState(() => configValues(fields, saved))
   // What the save builds on. Keys the form does not declare are kept, except
@@ -58,7 +59,6 @@ function ThemeSettings({ theme, saved, onClose }: {
   // number, where Number("") would read as 0.
   const typed = (f: ConfigField) =>
     f.type !== "number" ? values[f.key] : values[f.key] === "" ? NaN : Number(values[f.key])
-  const differs = (f: ConfigField) => typed(f) !== f.default
 
   async function save(e: React.FormEvent) {
     e.preventDefault()
@@ -80,7 +80,7 @@ function ThemeSettings({ theme, saved, onClose }: {
         method: "PUT",
         body: JSON.stringify(configOverrides(fields, base, Object.fromEntries(fields.map((f) => [f.key, typed(f)])))),
       })
-      toast.success("主题设置已保存，公开页刷新后生效")
+      toast.success("设置已保存")
       onClose()
     } catch (e) {
       toast.error((e as Error).message)
@@ -89,97 +89,49 @@ function ThemeSettings({ theme, saved, onClose }: {
     }
   }
 
-  const input = (field: ConfigField) =>
-    field.type === "boolean" ? (
-      <OptionRow key={field.key} title={label(field)} hint={field.help} toggle>
-        <Switch checked={values[field.key] as boolean} onCheckedChange={(v) => set(field.key, v)} />
-      </OptionRow>
-    ) : (
-      <Field key={field.key} label={label(field)} hint={field.help} className={large && field.type === "text" ? "sm:col-span-2" : ""}>
-        {field.type === "text" ? (
-          <textarea
-            rows={4}
-            className={`${TEXT_BOX} text-sm`}
-            value={values[field.key] as string}
-            onChange={(e) => set(field.key, e.target.value)}
-          />
-        ) : field.type === "select" ? (
-          <Select value={values[field.key] as string} onValueChange={(v) => set(field.key, v)}>
-            <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
-            <SelectContent position="popper">
-              {field.options!.map((o) => (
-                <SelectItem key={o.value} value={o.value}>{o.label || o.value}</SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        ) : field.type === "number" ? (
-          <Input
-            type="number"
-            required
-            step="any"
-            min={field.min}
-            max={field.max}
-            value={String(values[field.key])}
-            onChange={(e) => set(field.key, e.target.value)}
-          />
-        ) : (
-          <Input value={values[field.key] as string} onChange={(e) => set(field.key, e.target.value)} />
-        )}
-      </Field>
-    )
+  const input = (field: ConfigField) => (
+    <ThemeSettingField key={field.key} field={field} value={values[field.key]} palette={palette}
+      setValue={(value) => set(field.key, value)} />
+  )
 
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
       <DialogContent
-        onOpenAutoFocus={(e) => e.preventDefault()}
-        className={large ? "flex h-[min(46rem,calc(100dvh-2rem))] flex-col overflow-hidden sm:max-w-4xl" : "sm:max-w-lg"}
+        aria-describedby={undefined}
+        onOpenAutoFocus={(e) => { e.preventDefault(); title.current?.focus() }}
+        data-theme-settings={paged ? "grouped" : "plain"}
+        data-settings-palette={palette}
+        className="flex max-h-[calc(100dvh-1rem)] max-w-[calc(100%-1rem)] flex-col gap-0 overflow-hidden bg-card p-0 text-foreground sm:max-w-[45rem]"
       >
-        <DialogHeader>
-          <DialogTitle>{theme.name} 设置</DialogTitle>
+        <DialogHeader className="shrink-0 border-b px-4 py-4 text-left sm:px-5">
+          <DialogTitle ref={title} tabIndex={-1} className="pl-0 pr-10 text-base leading-6 outline-none">{theme.name} 设置</DialogTitle>
         </DialogHeader>
-        <form className="flex min-h-0 flex-1 flex-col gap-4" onSubmit={save}>
-          <div className="flex min-h-0 flex-1 flex-col gap-4 sm:flex-row">
+        <form className="flex min-h-0 flex-1 flex-col" noValidate onSubmit={save}>
+          <div className="theme-settings-body">
             {paged && (
-              <nav className="-mx-1 flex shrink-0 gap-1 overflow-x-auto px-1 pb-1 sm:mx-0 sm:w-48 sm:flex-col sm:overflow-y-auto sm:px-0">
+              <nav className="theme-settings-nav" aria-label="设置分组">
                 {sections.map((section, index) => (
                   <button
                     key={index}
                     type="button"
-                    aria-current={index === current}
+                    aria-current={index === current ? "true" : undefined}
                     onClick={() => setCurrent(index)}
-                    className={`flex shrink-0 items-center gap-2 rounded-md px-3 py-1.5 text-left text-sm transition-colors ${
-                      index === current ? "bg-muted font-medium" : "text-muted-foreground hover:bg-muted/60 hover:text-foreground"
-                    }`}
                   >
-                    <span className="whitespace-nowrap sm:whitespace-normal">{section.label}</span>
-                    {section.fields.some(differs) && (
-                      <span className="ml-auto size-1.5 shrink-0 rounded-full bg-primary" title="有改动" />
-                    )}
+                    {section.label}
                   </button>
                 ))}
               </nav>
             )}
-            {/* The scrollbar's width stays reserved, as a page of fields
-                taller than the dialog is picked or left. */}
-            <div className={`min-h-0 flex-1 ${large ? "overflow-y-auto pr-1 [scrollbar-gutter:stable]" : ""}`}>
-              <div className={`grid items-start gap-4 ${large ? "sm:grid-cols-2" : ""}`}>
-                {paged
-                  ? sections[current].fields.map(input)
-                  : form.map((entry, index) =>
-                      entry.type === "title" ? (
-                        <h3 key={`title-${index}`} className={`pt-2 text-sm font-semibold first:pt-0 ${large ? "sm:col-span-2" : ""}`}>
-                          {entry.label}
-                        </h3>
-                      ) : (
-                        input(entry)
-                      ),
-                    )}
-              </div>
+            <div className="theme-settings-fields" key={paged ? current : "all"}>
+              {paged
+                ? sections[current].fields.map(input)
+                : form.map((entry, index) =>
+                  entry.type === "title"
+                    ? <h3 key={`title-${index}`} className="py-3 text-sm font-semibold">{entry.label}</h3>
+                    : input(entry))}
             </div>
           </div>
-          {/* One row on a phone as well: stacked, the three buttons would take a
-              third of the height the fields have. */}
-          <DialogFooter className="flex-row items-center border-t pt-4">
+          <DialogFooter className="shrink-0 flex-row items-center gap-1.5 border-t px-3 py-3 sm:gap-2 sm:px-5">
             <Button
               type="button"
               variant="ghost"
@@ -189,14 +141,53 @@ function ThemeSettings({ theme, saved, onClose }: {
                 setBase({})
               }}
             >
-              {paged ? "全部恢复默认" : "恢复默认"}
+              恢复默认
             </Button>
             <Button type="button" variant="ghost" onClick={onClose}>取消</Button>
-            <Button type="submit" disabled={saving}>保存</Button>
+            <Button type="submit" disabled={saving}>{saving ? "保存中…" : "保存"}</Button>
           </DialogFooter>
         </form>
       </DialogContent>
     </Dialog>
+  )
+}
+
+function ThemeSettingField({ field, value, palette, setValue }: {
+  field: ConfigField
+  value: unknown
+  palette?: "neutral"
+  setValue: (value: string | boolean) => void
+}) {
+  const id = useId()
+  const isSwitch = field.type === "boolean"
+  const Row = isSwitch ? "label" : "div"
+  const control = { id, "aria-labelledby": `${id}-label`, "aria-describedby": field.help ? `${id}-help` : undefined }
+  const name = field.label || field.key
+  return (
+    <Row data-theme-field={field.key} data-field-type={field.type}>
+      <span className="theme-setting-copy">
+        {isSwitch ? <span id={control["aria-labelledby"]}>{name}</span> : <label id={control["aria-labelledby"]} htmlFor={id}>{name}</label>}
+        {field.help && <span id={control["aria-describedby"]} className="theme-setting-help">{field.help}</span>}
+      </span>
+      <span className="theme-setting-control">
+        {isSwitch ? (
+          <Switch {...control} checked={value as boolean} onCheckedChange={setValue} />
+        ) : field.type === "text" ? (
+          <textarea {...control} rows={3} className={TEXT_BOX} value={String(value)} onChange={(e) => setValue(e.target.value)} />
+        ) : field.type === "select" ? (
+          <Select value={String(value)} onValueChange={setValue}>
+            <SelectTrigger {...control} className="w-full"><SelectValue /></SelectTrigger>
+            <SelectContent position="popper" align="start" data-settings-palette={palette}>
+              {field.options!.map((option) => <SelectItem key={option.value} value={option.value}>{option.label || option.value}</SelectItem>)}
+            </SelectContent>
+          </Select>
+        ) : (
+          <Input {...control} type={field.type === "number" ? "number" : "text"}
+            min={field.min} max={field.max} step="any" required={field.type === "number"}
+            value={String(value)} onChange={(e) => setValue(e.target.value)} />
+        )}
+      </span>
+    </Row>
   )
 }
 
