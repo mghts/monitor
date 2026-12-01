@@ -18,7 +18,7 @@ import { zoneNames, zoneOffset } from "@/lib/format"
 // keeps a new name that merely prefixes an existing one.
 type Suggestion = { value: string; note?: string }
 
-export function SuggestInput({ options, empty, label, value, onChange, maxLength, pickFirst, searchNotes, fresh }: {
+export function SuggestInput({ options, empty, label, value, onChange, maxLength, pickFirst, searchNotes, fresh, inputId, descriptionId }: {
   options: () => Suggestion[]
   empty: string
   label: string
@@ -27,6 +27,8 @@ export function SuggestInput({ options, empty, label, value, onChange, maxLength
   maxLength?: number
   pickFirst?: boolean
   searchNotes?: boolean
+  inputId?: string
+  descriptionId?: string
   /** Said under the list when the typed value is not one of the options. */
   fresh?: (typed: string) => string
 }) {
@@ -87,8 +89,10 @@ export function SuggestInput({ options, empty, label, value, onChange, maxLength
         <div className="relative">
           <Input
             ref={input}
+            id={inputId}
             role="combobox"
             aria-label={label}
+            aria-describedby={descriptionId}
             aria-expanded={shown}
             aria-controls={id}
             aria-autocomplete="list"
@@ -164,17 +168,21 @@ export function SuggestInput({ options, empty, label, value, onChange, maxLength
 // The zones the hub's tzdata lists (`timezones` in its settings), each with
 // its offset now, for the hub's zone and a node's billing zone. The browser's
 // own list stands in only when the hub sent none.
-export function ZoneInput({ zones, empty, value, onChange }: {
+export function ZoneInput({ zones, empty, value, onChange, inputId, descriptionId }: {
   zones: string[]
   empty: string
   value: string
   onChange: (value: string) => void
+  inputId?: string
+  descriptionId?: string
 }) {
   return (
     <SuggestInput
       options={() => (zones.length ? zones : zoneNames()).map((zone) => ({ value: zone, note: zoneOffset(zone) }))}
       empty={empty}
       label="时区"
+      inputId={inputId}
+      descriptionId={descriptionId}
       value={value}
       onChange={onChange}
       pickFirst
