@@ -117,7 +117,7 @@ export function SettingsTab({ onSaved }: { onSaved: () => void }) {
     try {
       const ok = await save({
         site_name: String(s.site_name ?? ""),
-        custom_css: String(s.custom_css ?? ""),
+        custom_head: String(s.custom_head ?? ""),
         retention_days: String(s.retention_days || "30"),
         github_proxy: String(s.github_proxy ?? ""),
         timezone: zone.trim(),
@@ -198,10 +198,10 @@ export function SettingsTab({ onSaved }: { onSaved: () => void }) {
                 value={String(s.retention_days ?? "")}
                 onChange={(e) => set("retention_days", e.target.value)} placeholder="30" />
             </SettingRow>
-            <SettingRow id="site-custom-css" label="自定义 CSS" note="应用于状态页，切换主题后保留。留空并保存可恢复主题样式。">
-              <textarea id="site-custom-css" aria-describedby="site-custom-css-note" rows={5}
+            <SettingRow id="site-custom-head" label="自定义 Header" note="插入状态页的 HTML &lt;head&gt;，支持样式、元信息和脚本。留空并保存可停用。">
+              <textarea id="site-custom-head" aria-describedby="site-custom-head-note" rows={5}
                 className="min-h-24 resize-y rounded-md border px-3 py-2 font-mono" spellCheck={false}
-                value={String(s.custom_css ?? "")} onChange={(e) => set("custom_css", e.target.value)} />
+                value={String(s.custom_head ?? "")} onChange={(e) => set("custom_head", e.target.value)} />
             </SettingRow>
           </div>
         </section>

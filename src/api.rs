@@ -1752,6 +1752,7 @@ pub async fn delete_ping_task(_: Admin, State(app): State<Shared>, Path(id): Pat
 const READABLE_SETTINGS: &[&str] = &[
     "site_name",
     "custom_css",
+    "custom_head",
     "public_page",
     "github_client_id",
     "github_allowed_users",
@@ -2525,7 +2526,12 @@ pub async fn settings(
     // proxy's own address means it does not.
     out.insert("your_address".into(), json!(client_ip(&app, &headers, peer.ip()).to_string()));
     for key in READABLE_SETTINGS {
-        out.insert((*key).to_owned(), json!(app.db.get(key).unwrap_or_default()));
+        let value = if *key == "custom_head" {
+            crate::frontend::site_head(&app)
+        } else {
+            app.db.get(key).unwrap_or_default()
+        };
+        out.insert((*key).to_owned(), json!(value));
     }
     // The one readable key with a default that also rejects the empty string:
     // `setting_error` below refuses "" and `save_settings` writes nothing when any

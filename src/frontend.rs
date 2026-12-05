@@ -95,21 +95,35 @@ pub async fn serve(State(app): State<Shared>, headers: HeaderMap, uri: Uri) -> R
         if path.starts_with("admin/") {
             html
         } else {
-            link_site_css(&app, html)
+            stamp_site_head(&app, &headers, html)
         }
     })
 }
 
-/// Only a fixed link goes into the shell. The saved CSS is served as its own
-/// stylesheet and can never become part of the surrounding HTML.
-fn link_site_css(app: &App, html: Vec<u8>) -> Vec<u8> {
-    if !app.db.get("custom_css").is_some_and(|css| !css.trim().is_empty()) {
+/// Preserve existing styles until the administrator replaces or clears the
+/// head. Keep legacy CSS in the stylesheet so it is never parsed as HTML.
+pub(crate) fn site_head(app: &App) -> String {
+    app.db.get("custom_head").unwrap_or_else(|| {
+        if app.db.get("custom_css").is_some_and(|css| !css.trim().is_empty()) {
+            "<link rel=\"stylesheet\" href=\"/api/site.css\">".into()
+        } else {
+            String::new()
+        }
+    })
+}
+
+/// The admin-provided markup belongs only in the status page shell.
+fn stamp_site_head(app: &App, headers: &HeaderMap, html: Vec<u8>) -> Vec<u8> {
+    let head = site_head(app);
+    if head.trim().is_empty() || !(app.public_page() || authed(app, headers)) {
         return html;
     }
     match String::from_utf8(html) {
         Ok(mut html) => {
-            let position = html.to_ascii_lowercase().rfind("</head>").unwrap_or(html.len());
-            html.insert_str(position, "<link rel=\"stylesheet\" href=\"/api/site.css\">");
+            let lower = html.to_ascii_lowercase();
+            if let Some(position) = lower.find("</head>").or_else(|| lower.find("<body")) {
+                html.insert_str(position, &head);
+            }
             html.into_bytes()
         }
         Err(e) => e.into_bytes(),

@@ -1457,6 +1457,57 @@ mod tests {
         assert!(read(get(path).await.unwrap()).await.is_empty());
     }
 
+    #[tokio::test]
+    async fn custom_head_replaces_the_legacy_css_link_only_on_visible_status_pages() {
+        use axum::{body, http::Request};
+        use tower::ServiceExt;
+
+        let app = Arc::new(app(""));
+        let routes = router(app.clone());
+        let cookie = auth::issue_session(&app, &HeaderMap::new()).unwrap();
+        let cookie = cookie.split(';').next().unwrap();
+        let get = |path: &str, signed_in: bool| {
+            let mut request = Request::get(path);
+            if signed_in {
+                request = request.header(header::COOKIE, cookie);
+            }
+            routes.clone().oneshot(request.body(body::Body::empty()).unwrap())
+        };
+        let read = |response: Response| async {
+            String::from_utf8(body::to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec())
+                .unwrap()
+        };
+        let save = |value: &str| {
+            let request = Request::put("/api/settings")
+                .header(header::COOKIE, cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(body::Body::from(serde_json::json!({"custom_head": value}).to_string()))
+                .unwrap();
+            routes.clone().oneshot(request)
+        };
+        let head = "<meta name=\"test-site-head\" content=\"enabled\">\n<script defer src=\"https://example.test/fixture.js\"></script>";
+        let legacy = ":root { --accent: teal; }";
+        assert!(frontend::site_head(&app).is_empty());
+        app.db.set("custom_css", legacy).unwrap();
+        assert!(frontend::site_head(&app).contains("/api/site.css"));
+        assert_eq!(save(head).await.unwrap().status(), StatusCode::OK);
+
+        let public = read(get("/", false).await.unwrap()).await;
+        assert!(public.split_once("</head>").unwrap().0.contains(head));
+        assert!(!public.contains("/api/site.css"));
+        assert!(read(get("/node/5", false).await.unwrap()).await.contains(head));
+        assert!(!read(get("/admin/settings", true).await.unwrap()).await.contains(head));
+
+        app.db.set("public_page", "off").unwrap();
+        assert!(!read(get("/", false).await.unwrap()).await.contains(head));
+        assert!(read(get("/", true).await.unwrap()).await.contains(head));
+        assert_eq!(save("").await.unwrap().status(), StatusCode::OK);
+        assert!(frontend::site_head(&app).is_empty());
+        let public = read(get("/", true).await.unwrap()).await;
+        assert!(!public.contains(head) && !public.contains("/api/site.css"));
+        assert_eq!(app.db.get("custom_css").as_deref(), Some(legacy));
+    }
+
     /// A request as a reverse proxy would forward it, or as it arrives with none
     /// in front.
     fn proto(forwarded: Option<&str>) -> HeaderMap {
