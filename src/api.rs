@@ -177,7 +177,7 @@ fn addresses<'a>(
     exits: [&'a str; 2],
     (ipv4, ipv6): (&'a str, &'a str),
     (pin4, pin6): (&'a str, &'a str),
-) -> Vec<(&'a str, &'static str)> {
+) -> impl Iterator<Item = (&'a str, &'static str)> + Clone {
     let public =
         |a: &str, v6: bool| a.parse::<IpAddr>().is_ok_and(|a| a.is_ipv6() == v6 && agent_ws::public(a));
     let family = |pin: &'a str, held: &'a str, v6: bool| {
@@ -191,15 +191,16 @@ fn addresses<'a>(
             exits.into_iter().find(|ip| public(ip, v6)).map(|exit| (exit, "exit"))
         }
     };
-    let shown: Vec<_> = [family(pin4, ipv4, false), family(pin6, ipv6, true)].into_iter().flatten().collect();
-    if !shown.is_empty() {
-        return shown;
-    }
-    let held: Vec<_> = [ipv4, ipv6].into_iter().filter(|a| !a.is_empty()).map(|a| (a, "interface")).collect();
-    if !held.is_empty() {
-        return held;
-    }
-    [exits[0]].into_iter().filter(|a| !a.is_empty()).map(|a| (a, "connection")).collect()
+    let shown = [family(pin4, ipv4, false), family(pin6, ipv6, true)];
+    let held = [ipv4, ipv6].map(|a| (!a.is_empty()).then_some((a, "interface")));
+    let selected = if shown.iter().any(Option::is_some) {
+        shown
+    } else if held.iter().any(Option::is_some) {
+        held
+    } else {
+        [(!exits[0].is_empty()).then_some((exits[0], "connection")), None]
+    };
+    selected.into_iter().flatten()
 }
 
 /// One node as the UI consumes it: stored config, live metrics and the hub's
@@ -244,6 +245,8 @@ struct NodeView<'a> {
     ip: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     ipv4: Option<&'a str>,
+    /// First octet of the selected public IPv4. No subnet or host bits are sent.
+    ipv4_a: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     ipv4_auto: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -364,26 +367,29 @@ fn node_view<'a>(
     // connected but not yet reporting, which is not a timestamp, so it falls
     // back to the stored value and "offline since" survives the gap.
     let last_seen = current.map(|a| a.last_seen).filter(|t| *t > 0).unwrap_or(node.last_seen);
-    // Address and private notes never leave the panel. The token is not here at
+    // Full addresses and private notes never leave the panel. The token is not here at
     // all: the panel reads it from `node_token` as it shows the install command.
     let private = |value: &'a str| full.then_some(value);
     let held = (node.ipv4.as_str(), node.ipv6.as_str());
     let (pin4, pin6) = (node.ipv4_pin.as_str(), node.ipv6_pin.as_str());
     let exits = [node.ip.as_str(), node.ip_other.as_str()];
+    let visible_addresses = addresses(exits, held, (pin4, pin6));
+    let ipv4_a = visible_addresses.clone().find_map(|(address, _)| {
+        let ip = address.parse::<Ipv4Addr>().ok()?;
+        agent_ws::public(IpAddr::V4(ip)).then_some(ip.octets()[0])
+    });
     // What each family shows with its own pin cleared and the other's kept,
     // for the edit form to offer as the fallback.
     let auto = |pins, v6: bool| {
         full.then(|| {
             addresses(exits, held, pins)
-                .into_iter()
                 .find(|(a, _)| a.contains(':') == v6)
                 .map_or("", |(a, _)| a)
         })
     };
     NodeView {
         addresses: full.then(|| {
-            addresses(exits, held, (pin4, pin6))
-                .into_iter()
+            visible_addresses
                 .map(|(address, source)| Address { address, source })
                 .collect()
         }),
@@ -423,6 +429,7 @@ fn node_view<'a>(
         interval: full.then(|| current.and_then(Agent::interval)),
         ip: private(&node.ip),
         ipv4: private(&node.ipv4),
+        ipv4_a,
         ipv4_auto: auto(("", pin6), false),
         ipv4_pin: private(&node.ipv4_pin),
         ipv6: private(&node.ipv6),
@@ -3359,8 +3366,9 @@ mod tests {
         let public = visible_nodes(&app, false).unwrap();
         assert_eq!(public.len(), 1, "a node marked private must not be listed");
         assert_eq!(public[0]["name"], "open");
+        assert_eq!(public[0]["ipv4_a"], 198);
         // Disclosing the token would let any visitor impersonate the node.
-        for hidden in ["ip", "addresses", "ipv4_auto", "ipv6_auto", "remark", "hostname", "token", "interval"]
+        for hidden in ["ip", "addresses", "ipv4", "ipv4_auto", "ipv4_pin", "ipv6", "ipv6_auto", "ipv6_pin", "remark", "hostname", "token", "interval"]
         {
             assert!(public[0].get(hidden).is_none(), "{hidden} must not be public");
         }
@@ -3469,7 +3477,7 @@ mod tests {
     #[test]
     fn a_node_shows_the_address_it_is_reached_by() {
         let rows = |ip, held, pins| -> Vec<String> {
-            addresses([ip, ""], held, pins).into_iter().map(|(a, source)| format!("{a} {source}")).collect()
+            addresses([ip, ""], held, pins).map(|(a, source)| format!("{a} {source}")).collect()
         };
         let none = ("", "");
         // A public interface is the machine; a different exit in front of it is a
@@ -3496,7 +3504,6 @@ mod tests {
         // and the one in a family the interface lacks is a translator again.
         let both = |held| -> Vec<String> {
             addresses(["203.0.113.7", "2001:db8:1::9"], held, none)
-                .into_iter()
                 .map(|(a, source)| format!("{a} {source}"))
                 .collect()
         };
@@ -3559,6 +3566,7 @@ mod tests {
             (&view["ipv4_auto"], &view["ipv6_auto"]),
             (&json!("203.0.113.7"), &json!("2401:b60:1c::5"))
         );
+        assert_eq!(visible_nodes(&app, false).unwrap()[0]["ipv4_a"], 198, "the public octet follows the panel address");
 
         // Private addresses show only when nothing public is known, so the pin
         // the other family keeps decides: v4 falls back to nothing while the v6
@@ -3571,6 +3579,8 @@ mod tests {
         app.db.update_node(lan, &patch).unwrap();
         let view = visible_nodes(&app, true).unwrap().into_iter().find(|v| v["id"] == lan).unwrap();
         assert_eq!((&view["ipv4_auto"], &view["ipv6_auto"]), (&json!(""), &json!("fd00::5")));
+        let public = visible_nodes(&app, false).unwrap().into_iter().find(|v| v["id"] == lan).unwrap();
+        assert_eq!(public["ipv4_a"], Value::Null, "a LAN-only address has no public octet");
     }
 
     #[tokio::test]
@@ -4052,6 +4062,7 @@ mod tests {
             "expires_in",
             "group",
             "id",
+            "ipv4_a",
             "kernel",
             "last_seen",
             "last_seen_ago",
