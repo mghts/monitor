@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::api::answer;
-use crate::auth::random_token;
+use crate::auth::{authed, random_token};
 use crate::{App, Shared};
 
 // A release build takes `assets/` from the tables `build.rs` writes instead,
@@ -90,7 +90,41 @@ pub struct Theme {
 pub async fn serve(State(app): State<Shared>, headers: HeaderMap, uri: Uri) -> Response {
     let known = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok());
     let path = uri.path().trim_start_matches('/');
-    respond(&app, path, uri.query(), known, &headers, &|html| stamp_icons(&app, html))
+    respond(&app, path, uri.query(), known, &headers, &|html| {
+        let html = stamp_icons(&app, html);
+        if path.starts_with("admin/") {
+            html
+        } else {
+            link_site_css(&app, html)
+        }
+    })
+}
+
+/// Only a fixed link goes into the shell. The saved CSS is served as its own
+/// stylesheet and can never become part of the surrounding HTML.
+fn link_site_css(app: &App, html: Vec<u8>) -> Vec<u8> {
+    if !app.db.get("custom_css").is_some_and(|css| !css.trim().is_empty()) {
+        return html;
+    }
+    match String::from_utf8(html) {
+        Ok(mut html) => {
+            let position = html.to_ascii_lowercase().rfind("</head>").unwrap_or(html.len());
+            html.insert_str(position, "<link rel=\"stylesheet\" href=\"/api/site.css\">");
+            html.into_bytes()
+        }
+        Err(e) => e.into_bytes(),
+    }
+}
+
+pub async fn site_css(State(app): State<Shared>, headers: HeaderMap) -> Response {
+    if !app.public_page() && !authed(&app, &headers) {
+        return answer(StatusCode::UNAUTHORIZED, "需要登录后查看");
+    }
+    let known = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok());
+    let mut response = asset("site.css", app.db.get("custom_css").unwrap_or_default(), known);
+    response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/css; charset=utf-8"));
+    response.headers_mut().insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    response
 }
 
 /// What `serve` answers for `path`. `shell` rewrites the HTML shell on its way
@@ -449,6 +483,11 @@ pub fn themes(app: &App) -> std::io::Result<Vec<Theme>> {
         if list.iter().any(|theme| theme.short == configured) { configured } else { "default".into() };
     for theme in &mut list {
         theme.selected = theme.short == selected;
+        if theme.short == "jikasei" {
+            if let Some(fields) = theme.config.as_mut().and_then(serde_json::Value::as_array_mut) {
+                fields.retain(|field| field["key"].as_str() != Some("customCss"));
+            }
+        }
     }
     list[1..].sort_by(|a, b| a.name.cmp(&b.name));
     Ok(list)

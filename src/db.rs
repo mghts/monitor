@@ -260,7 +260,7 @@ CREATE TABLE IF NOT EXISTS session (
 /// cannot: `open` runs `SCHEMA` before migrating, and on an older file the
 /// column is not there yet. `an_upgraded_release_matches_a_fresh_database`
 /// holds every migration to these rules, starting from v1.0.0's schema.
-const SCHEMA_VERSION: i64 = 15;
+const SCHEMA_VERSION: i64 = 16;
 
 /// Adds a column older databases lack. A duplicate column indicates the
 /// migration has already run; every other error must propagate.
@@ -446,6 +446,17 @@ fn migrate_to_15(conn: &Connection) -> Result<()> {
     add_column(conn, "node", "traffic_base INTEGER NOT NULL DEFAULT 1024")
 }
 
+fn migrate_to_16(conn: &Connection) -> Result<()> {
+    let Some(saved) = setting(conn, "theme_config:jikasei")? else { return Ok(()) };
+    let Ok(config) = serde_json::from_str::<serde_json::Value>(&saved) else { return Ok(()) };
+    if let Some(css) = config["customCss"].as_str() {
+        // Leave the theme's stored copy for rollback. An explicit empty site
+        // setting also takes precedence if this migration is run again.
+        conn.execute("INSERT OR IGNORE INTO setting (key, value) VALUES ('custom_css', ?1)", [css])?;
+    }
+    Ok(())
+}
+
 /// Brings a database already in service up to `SCHEMA_VERSION` and stamps it.
 /// `from` is its current version, so a fresh file passes `SCHEMA_VERSION` and
 /// receives only the stamp.
@@ -503,6 +514,9 @@ fn migrate(conn: &Connection, from: i64) -> Result<()> {
     }
     if from < 15 {
         migrate_to_15(&tx)?;
+    }
+    if from < 16 {
+        migrate_to_16(&tx)?;
     }
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     tx.commit()?;
@@ -4908,6 +4922,27 @@ mod tests {
         assert_eq!(dump(&db.conn()), upgraded, "a second run changes nothing");
         let version: i64 = db.conn().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         assert_eq!(version, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn monitor_m_css_moves_to_site_settings_without_overwriting_a_clear() {
+        let scratch = Scratch::new();
+        let db = Db::open(&scratch.0).unwrap();
+        let css = ":root {\n  --accent: teal;\n}";
+        let legacy = serde_json::json!({"customCss": css, "globeOn": false}).to_string();
+        db.set("theme_config:jikasei", &legacy).unwrap();
+        db.conn().execute_batch("PRAGMA user_version = 15").unwrap();
+        drop(db);
+
+        let db = Db::open(&scratch.0).unwrap();
+        assert_eq!(db.get("custom_css").as_deref(), Some(css));
+        assert_eq!(db.get("theme_config:jikasei").as_deref(), Some(legacy.as_str()));
+        db.set("custom_css", "").unwrap();
+        db.conn().execute_batch("PRAGMA user_version = 15").unwrap();
+        drop(db);
+
+        let db = Db::open(&scratch.0).unwrap();
+        assert_eq!(db.get("custom_css").as_deref(), Some(""));
     }
 
     /// The trigger fails the UPDATE in `migrate_to_5` after `migrate_to_4` has

@@ -792,6 +792,7 @@ fn router(app: Shared) -> Router {
     Router::new()
         // Read paths; the public page reaches these unauthenticated.
         .route("/api/me", get(api::me))
+        .route("/api/site.css", get(frontend::site_css))
         .route("/api/nodes", get(api::nodes))
         .route("/api/nodes/{id}/metrics", get(api::metrics))
         .route("/api/ws", get(api::live_ws))
@@ -1413,6 +1414,47 @@ mod tests {
             PathBuf::from("themes"),
             tokio::sync::mpsc::channel(1).0,
         )
+    }
+
+    #[tokio::test]
+    async fn site_css_is_served_to_the_status_page_and_can_be_cleared() {
+        use axum::{body, http::Request};
+        use tower::ServiceExt;
+
+        let app = Arc::new(app(""));
+        let routes = router(app.clone());
+        let get =
+            |path| routes.clone().oneshot(Request::builder().uri(path).body(body::Body::empty()).unwrap());
+        let read =
+            |response: Response| async { body::to_bytes(response.into_body(), usize::MAX).await.unwrap() };
+        let shell = |bytes: body::Bytes| String::from_utf8(bytes.to_vec()).unwrap();
+        let path = "/api/site.css";
+        let css = ":root {\n  --accent: teal;\n}";
+
+        let cookie = auth::issue_session(&app, &HeaderMap::new()).unwrap();
+        let save = |value: &str| {
+            let request = Request::put("/api/settings")
+                .header(header::COOKIE, cookie.split(';').next().unwrap())
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(body::Body::from(serde_json::json!({"custom_css": value}).to_string()))
+                .unwrap();
+            routes.clone().oneshot(request)
+        };
+        assert_eq!(save(css).await.unwrap().status(), StatusCode::OK);
+        let public = shell(read(get("/").await.unwrap()).await);
+        assert!(public.split_once("</head>").unwrap().0.contains(path));
+        assert!(!public.contains(css));
+        assert!(!shell(read(get("/admin/settings").await.unwrap()).await).contains(path));
+        let response = get(path).await.unwrap();
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "text/css; charset=utf-8");
+        assert_eq!(read(response).await.as_ref(), css.as_bytes());
+
+        app.db.set("public_page", "off").unwrap();
+        assert_eq!(get(path).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        app.db.set("public_page", "on").unwrap();
+        assert_eq!(save("").await.unwrap().status(), StatusCode::OK);
+        assert!(!shell(read(get("/").await.unwrap()).await).contains(path));
+        assert!(read(get(path).await.unwrap()).await.is_empty());
     }
 
     /// A request as a reverse proxy would forward it, or as it arrives with none

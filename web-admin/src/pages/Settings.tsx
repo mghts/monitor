@@ -117,6 +117,7 @@ export function SettingsTab({ onSaved }: { onSaved: () => void }) {
     try {
       const ok = await save({
         site_name: String(s.site_name ?? ""),
+        custom_css: String(s.custom_css ?? ""),
         retention_days: String(s.retention_days || "30"),
         github_proxy: String(s.github_proxy ?? ""),
         timezone: zone.trim(),
@@ -196,6 +197,11 @@ export function SettingsTab({ onSaved }: { onSaved: () => void }) {
               <Input id="site-retention" aria-describedby="site-retention-note" type="number" min={1} max={365}
                 value={String(s.retention_days ?? "")}
                 onChange={(e) => set("retention_days", e.target.value)} placeholder="30" />
+            </SettingRow>
+            <SettingRow id="site-custom-css" label="自定义 CSS" note="应用于状态页，切换主题后保留。留空并保存可恢复主题样式。">
+              <textarea id="site-custom-css" aria-describedby="site-custom-css-note" rows={5}
+                className="min-h-24 resize-y rounded-md border px-3 py-2 font-mono" spellCheck={false}
+                value={String(s.custom_css ?? "")} onChange={(e) => set("custom_css", e.target.value)} />
             </SettingRow>
           </div>
         </section>

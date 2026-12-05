@@ -1751,6 +1751,7 @@ pub async fn delete_ping_task(_: Admin, State(app): State<Shared>, Path(id): Pat
 /// set the GitHub secret but never read it back.
 const READABLE_SETTINGS: &[&str] = &[
     "site_name",
+    "custom_css",
     "public_page",
     "github_client_id",
     "github_allowed_users",
@@ -2434,7 +2435,14 @@ pub async fn theme_config(
     }
     match app.db.lookup(&theme_config_key(&short)) {
         Ok(saved) => {
-            let saved = saved.unwrap_or_else(|| "{}".into());
+            let mut saved = saved.unwrap_or_else(|| "{}".into());
+            // Hub serves this override even when Monitor M 1.56.0 is still installed.
+            if short == "jikasei" {
+                if let Ok(Value::Object(mut values)) = serde_json::from_str(&saved) {
+                    values.remove("customCss");
+                    saved = Value::Object(values).to_string();
+                }
+            }
             ([(header::CONTENT_TYPE, "application/json")], saved).into_response()
         }
         Err(e) => fail(e),
