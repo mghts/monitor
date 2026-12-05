@@ -381,18 +381,11 @@ fn node_view<'a>(
     // What each family shows with its own pin cleared and the other's kept,
     // for the edit form to offer as the fallback.
     let auto = |pins, v6: bool| {
-        full.then(|| {
-            addresses(exits, held, pins)
-                .find(|(a, _)| a.contains(':') == v6)
-                .map_or("", |(a, _)| a)
-        })
+        full.then(|| addresses(exits, held, pins).find(|(a, _)| a.contains(':') == v6).map_or("", |(a, _)| a))
     };
     NodeView {
-        addresses: full.then(|| {
-            visible_addresses
-                .map(|(address, source)| Address { address, source })
-                .collect()
-        }),
+        addresses: full
+            .then(|| visible_addresses.map(|(address, source)| Address { address, source }).collect()),
         agent_version: &node.agent_version,
         arch: &node.arch,
         billing_cycle: &node.billing_cycle,
@@ -3368,8 +3361,20 @@ mod tests {
         assert_eq!(public[0]["name"], "open");
         assert_eq!(public[0]["ipv4_a"], 198);
         // Disclosing the token would let any visitor impersonate the node.
-        for hidden in ["ip", "addresses", "ipv4", "ipv4_auto", "ipv4_pin", "ipv6", "ipv6_auto", "ipv6_pin", "remark", "hostname", "token", "interval"]
-        {
+        for hidden in [
+            "ip",
+            "addresses",
+            "ipv4",
+            "ipv4_auto",
+            "ipv4_pin",
+            "ipv6",
+            "ipv6_auto",
+            "ipv6_pin",
+            "remark",
+            "hostname",
+            "token",
+            "interval",
+        ] {
             assert!(public[0].get(hidden).is_none(), "{hidden} must not be public");
         }
         assert!(
@@ -3566,7 +3571,11 @@ mod tests {
             (&view["ipv4_auto"], &view["ipv6_auto"]),
             (&json!("203.0.113.7"), &json!("2401:b60:1c::5"))
         );
-        assert_eq!(visible_nodes(&app, false).unwrap()[0]["ipv4_a"], 198, "the public octet follows the panel address");
+        assert_eq!(
+            visible_nodes(&app, false).unwrap()[0]["ipv4_a"],
+            198,
+            "the public octet follows the panel address"
+        );
 
         // Private addresses show only when nothing public is known, so the pin
         // the other family keeps decides: v4 falls back to nothing while the v6
