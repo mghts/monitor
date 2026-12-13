@@ -128,9 +128,17 @@ exit $LASTEXITCODE
             foreach ($process in $previousAgents) {
                 $agent = Get-Process -Id $process.ProcessId -ErrorAction SilentlyContinue
                 if (-not $agent) { continue }
-                $restartPrevious = $null -ne $task
-                Stop-Process -InputObject $agent
-                if (-not $agent.WaitForExit(10000)) { throw 'The previous Agent process did not stop.' }
+                try {
+                    # A PID from the CIM snapshot might already have been reused.
+                    if ($agent.HasExited -or $agent.Path -ne $binary) { continue }
+                    $restartPrevious = $null -ne $task
+                    Stop-Process -InputObject $agent -ErrorAction Stop
+                    if (-not $agent.WaitForExit(10000)) { throw 'The previous Agent process did not stop.' }
+                } catch {
+                    # Stopping the supervisor can also end its child between
+                    # Get-Process and Stop-Process. Only accept a confirmed exit.
+                    if (-not $agent.HasExited) { throw }
+                }
             }
         }
         Install-File $candidate $binary $hadBinary
