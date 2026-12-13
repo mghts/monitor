@@ -152,7 +152,7 @@ export function Security({ site }: { site: string }) {
         <div>
           <Button
             size="sm"
-            disabled={password.length < 12}
+            disabled={Array.from(password).length < 12}
             // Every other session ends with the change, so the list is read again.
             onClick={() => save({ admin_password: password }, "密码已修改").then((ok) => { if (ok) { setPassword(""); sessions.load() } })}
           >

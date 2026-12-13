@@ -79,6 +79,12 @@ pub struct App {
     /// two have different threat models, and a batch install run with a stale
     /// key must not lock the operator out of the panel.
     pub registrations: auth::Throttle,
+    // Both operations replace every session. Keep them exclusive even if
+    // the request goes away while a blocking worker is still running.
+    account_change: Arc<tokio::sync::Mutex<()>>,
+    // Each upload kind has a single staging path, shared by all panel tabs.
+    restore_upload: api::Upload,
+    theme_upload: api::Upload,
     pub http: reqwest::Client,
     /// Public base URL when `--site` was given, empty otherwise. In the default
     /// case the hub is reached at whatever ip:port the browser used and the
@@ -122,6 +128,9 @@ impl App {
             snapshot: Mutex::default(),
             throttle: auth::Throttle::default(),
             registrations: auth::Throttle::default(),
+            account_change: Default::default(),
+            restore_upload: Default::default(),
+            theme_upload: Default::default(),
             http: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(15))
                 .build()
@@ -142,7 +151,9 @@ impl App {
     }
 
     pub fn public_page(&self) -> bool {
-        self.db.get("public_page").as_deref() != Some("off")
+        // A fresh installation is public. A failed lookup must not turn a
+        // private status page back on or expose its cached snapshot.
+        self.db.lookup("public_page").is_ok_and(|value| value.as_deref() != Some("off"))
     }
 
     /// Whether a session cookie may be marked Secure. With `--site` this follows
@@ -1054,7 +1065,7 @@ fn in_container() -> bool {
 /// Prints a one-time admin password when the database is first created, since a
 /// fresh hub is otherwise inaccessible until GitHub is configured.
 fn first_run(app: &App, url: &str) -> Result<()> {
-    if app.db.get("admin_password_hash").is_some() {
+    if app.db.lookup("admin_password_hash")?.is_some() {
         return Ok(());
     }
     let password = new_password(&app.db)?;
@@ -1351,6 +1362,8 @@ mod tests {
             }
         };
         let (form, over) = (2 * 1024, 65 * 1024);
+        let me = routes.clone().oneshot(request("GET", "/api/me", 0, "same-origin")).await.unwrap();
+        assert_eq!(me.headers()[header::CACHE_CONTROL], "no-store");
         let too_large = (StatusCode::PAYLOAD_TOO_LARGE, "提交的内容过大".to_owned());
         let refused = (StatusCode::FORBIDDEN, "请求来自其他网站，已拒绝".to_owned());
 
@@ -1824,6 +1837,18 @@ mod tests {
         // the row.
         app.db.set("github_proxy", "").unwrap();
         assert_eq!(release_url(&app, "x86_64"), direct);
+    }
+
+    #[test]
+    fn unreadable_settings_cannot_open_the_page_or_rotate_the_password() {
+        let app = App::for_test(Db::open(":memory:").unwrap());
+        assert!(app.public_page());
+        app.db.execute_for_test(
+            "INSERT INTO setting(key, value) VALUES ('public_page', X'ff'), ('admin_password_hash', X'ff')",
+        );
+        assert!(!app.public_page());
+        assert!(first_run(&app, "http://localhost").is_err());
+        assert!(app.db.lookup("admin_password_hash").is_err());
     }
 
     #[test]

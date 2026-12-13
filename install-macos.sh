@@ -113,7 +113,7 @@ fi
 
 candidate=$(mktemp "$root/.agent.XXXXXX")
 headers=$(mktemp "$root/.headers.XXXXXX")
-curl -fsS --retry 2 --connect-timeout 10 --max-time 120 --proto '=http,https' \
+curl -q -fsS --retry 2 --connect-timeout 10 --max-time 120 --proto '=http,https' \
 	-D "$headers" -o "$candidate" "$download_server/agent/$target" ||
 	die "could not download the Agent from $download_server"
 expected=$(awk 'tolower($1) == "x-checksum-sha256:" { sub(/\r$/, "", $2); print tolower($2) }' "$headers")

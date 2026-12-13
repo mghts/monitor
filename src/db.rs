@@ -541,6 +541,13 @@ const TABLES: [&str; 10] = [
 /// still a backup this build restores.
 const HOURLY_TABLES: [&str; 2] = ["metric_hour", "ping_hour"];
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum Registration {
+    Closed,
+    Full,
+    Created,
+}
+
 /// One node's stored configuration and last known facts.
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct Node {
@@ -1273,24 +1280,47 @@ impl Db {
     /// As [`Db::get`], with a failed read kept apart from an absent key, for a
     /// caller that would otherwise act on "nothing saved".
     pub fn lookup(&self, key: &str) -> Result<Option<String>> {
-        setting(&self.conn(), key)
+        // Settings are never written by the reports' batch. A viewer checking
+        // public_page on every tick must not force an early WAL commit.
+        setting(&self.current(), key)
     }
 
     pub fn set(&self, key: &str, value: &str) -> Result<()> {
         put_setting(&self.conn(), key, value)
     }
 
-    /// Stores the GitHub allow list and drops the bindings of the logins it no
-    /// longer names, both or neither: a removal stored without its prune would
-    /// leave the old account bound when the name is added back.
-    pub fn set_github_allowed(&self, list: &str) -> Result<()> {
+    /// A settings form and its side effects commit together. In particular,
+    /// a failed write must not leave the password changed and the caller
+    /// signed out, or the old account bound to a removed GitHub login.
+    pub fn set_many(&self, values: &[(&str, &str)], session: Option<(&str, i64)>) -> Result<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        let ids = setting(&tx, crate::auth::GITHUB_IDS)?.unwrap_or_default();
-        put_setting(&tx, "github_allowed_users", list)?;
-        put_setting(&tx, crate::auth::GITHUB_IDS, &crate::auth::keep_listed(&ids, list))?;
+        for &(key, value) in values {
+            match key {
+                "github_allowed_users" => {
+                    let ids = setting(&tx, crate::auth::GITHUB_IDS)?.unwrap_or_default();
+                    put_setting(&tx, crate::auth::GITHUB_IDS, &crate::auth::keep_listed(&ids, value))?;
+                }
+                "admin_password_hash" => {
+                    tx.execute("DELETE FROM session", [])?;
+                }
+                _ => {}
+            }
+            put_setting(&tx, key, value)?;
+        }
+        if let Some((hash, expires)) = session {
+            tx.execute(
+                "INSERT INTO session (token_hash, expires_at) VALUES (?1, ?2)",
+                params![hash, expires],
+            )?;
+        }
         tx.commit()?;
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn set_github_allowed(&self, list: &str) -> Result<()> {
+        self.set_many(&[("github_allowed_users", list)], None)
     }
 
     /// The GitHub account id `login` is bound to, binding it to `id` when it has
@@ -1343,8 +1373,34 @@ impl Db {
     /// probe here, at most [`Self::MAX_PROBES_PER_NODE`] rows, a limit
     /// `save_ping_task` enforces.
     pub fn create_node(&self, n: &Node, token: &str) -> Result<i64> {
+        Self::insert_node(self.conn().transaction()?, n, token)
+    }
+
+    /// Recheck the window and its quota under the same lock as the insert.
+    /// A concurrent registration or key rotation can change either one.
+    pub fn register_node(&self, n: &Node, token: &str, key: &str, until: i64) -> Result<Registration> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
+        if key.is_empty()
+            || setting(&tx, "register_key")?.as_deref() != Some(key)
+            || setting(&tx, "register_until")?.and_then(|v| v.parse().ok()) != Some(until)
+            || crate::api::left_of(until, Utc::now().timestamp()) == 0
+        {
+            return Ok(Registration::Closed);
+        }
+        let count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM node WHERE created_at >= ?1",
+            [until - crate::api::REGISTER_WINDOW],
+            |r| r.get(0),
+        )?;
+        if count >= crate::api::REGISTER_LIMIT {
+            return Ok(Registration::Full);
+        }
+        Self::insert_node(tx, n, token)?;
+        Ok(Registration::Created)
+    }
+
+    fn insert_node(tx: rusqlite::Transaction<'_>, n: &Node, token: &str) -> Result<i64> {
         let id = next_id(&tx, "node")?;
         tx.execute(
             // A new node goes first, where the one who just added it looks. The
@@ -1393,12 +1449,6 @@ impl Db {
         )?;
         tx.commit()?;
         Ok(id)
-    }
-
-    /// How many nodes were created at or after `ts`. Bounds what one registration
-    /// window can add; see `api::REGISTER_LIMIT`.
-    pub fn nodes_created_since(&self, ts: i64) -> Result<i64> {
-        Ok(self.conn().query_row("SELECT COUNT(*) FROM node WHERE created_at >= ?1", [ts], |r| r.get(0))?)
     }
 
     /// Records when the node last reported, with the capacities that report
@@ -2818,7 +2868,7 @@ impl Db {
         // Read-write rather than read-only: a plain copy of a running hub's
         // database is in WAL mode, and SQLite cannot open such a file read-only
         // without its -shm companion.
-        let candidate = Connection::open(src)?;
+        let mut candidate = Connection::open(src)?;
         let health: String = candidate
             .query_row("PRAGMA integrity_check", [], |r| r.get(0))
             .context(crate::Shown(NOT_A_BACKUP.into()))?;
@@ -2867,10 +2917,6 @@ impl Db {
         // arrangement in which the restore has failed and the original data is
         // also gone.
         migrate(&candidate, version)?;
-        // The migration lands in a -wal beside a backup taken from a running hub.
-        // Checkpointed here so the copy below reads a single file.
-        let _ = candidate.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
-
         // Table names are not a schema. Pages are copied verbatim, so the columns
         // the file carries become the ones this hub's statements run against, and
         // eight correctly named tables holding the wrong columns pass every gate
@@ -2893,6 +2939,16 @@ impl Db {
                 refuse!("{NOT_A_BACKUP}：{table} 表缺少字段 {}", missing.join("、"));
             }
         }
+        // Prepare the copy before publishing any of its pages. Clearing these
+        // on the live connection afterwards would revive old credentials until
+        // the next write, possibly permanently if that write failed.
+        let tx = candidate.transaction()?;
+        tx.execute("DELETE FROM session", [])?;
+        put_setting(&tx, "origin_cdn_only", "off")?;
+        put_setting(&tx, "register_key", "")?;
+        put_setting(&tx, "register_until", "0")?;
+        tx.commit()?;
+        candidate.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
         Ok(())
     }
 
@@ -2935,17 +2991,21 @@ impl Db {
         Ok(())
     }
 
+    /// A password reset (including from the CLI) may finish during Argon2.
+    /// Check the verified hash and create the session in one SQLite statement.
+    pub fn create_password_session(&self, verified: &str, token_hash: &str, expires_at: i64) -> Result<bool> {
+        Ok(self.conn().execute(
+            "INSERT INTO session (token_hash, expires_at)
+             SELECT ?1, ?2 FROM setting WHERE key='admin_password_hash' AND value=?3",
+            params![token_hash, expires_at, verified],
+        )? == 1)
+    }
+
     pub fn session_valid(&self, token_hash: &str) -> bool {
-        self.conn()
-            .query_row(
-                "SELECT 1 FROM session WHERE token_hash=?1 AND expires_at > ?2",
-                params![token_hash, Utc::now().timestamp()],
-                |_| Ok(()),
-            )
-            .optional()
-            .ok()
-            .flatten()
-            .is_some()
+        self.current()
+            .prepare_cached("SELECT 1 FROM session WHERE token_hash=?1 AND expires_at > ?2")
+            .and_then(|mut stmt| stmt.exists(params![token_hash, Utc::now().timestamp()]))
+            .unwrap_or(false)
     }
 
     /// Live sessions, newest first. Expired rows are filtered here rather than
@@ -2970,23 +3030,7 @@ impl Db {
     /// neither: a reset that stored the hash and then failed would report failure
     /// while the old password no longer works.
     pub fn replace_password(&self, hash: &str) -> Result<()> {
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
-        tx.execute(
-            "INSERT INTO setting (key, value) VALUES ('admin_password_hash', ?1)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            [hash],
-        )?;
-        tx.execute("DELETE FROM session", [])?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// Invalidates every login. Used after a restore, which would otherwise
-    /// revive every session the backup holds.
-    pub fn drop_all_sessions(&self) -> Result<()> {
-        self.conn().execute("DELETE FROM session", [])?;
-        Ok(())
+        self.set_many(&[("admin_password_hash", hash)], None)
     }
 
     pub fn expire_sessions(&self) -> Result<()> {
@@ -3054,7 +3098,10 @@ fn issued(conn: &Connection, table: &str) -> Result<i64> {
 pub(crate) const ID_TABLES: [&str; 2] = ["node", "ping_task"];
 
 fn setting(conn: &Connection, key: &str) -> Result<Option<String>> {
-    Ok(conn.query_row("SELECT value FROM setting WHERE key = ?1", [key], |r| r.get(0)).optional()?)
+    Ok(conn
+        .prepare_cached("SELECT value FROM setting WHERE key = ?1")?
+        .query_row([key], |r| r.get(0))
+        .optional()?)
 }
 
 fn put_setting(conn: &Connection, key: &str, value: &str) -> Result<()> {
@@ -3428,6 +3475,25 @@ mod tests {
         db.insert_metric(id, 60, &serde_json::json!({"cpu": 1.0})).unwrap();
     }
 
+    #[test]
+    fn a_failed_settings_write_preserves_both_password_and_sessions() {
+        let db = Db::open(":memory:").unwrap();
+        db.replace_password("old").unwrap();
+        db.create_session("current", i64::MAX).unwrap();
+        db.conn()
+            .execute_batch(
+                "CREATE TRIGGER reject_name BEFORE INSERT ON setting WHEN NEW.key='site_name'
+             BEGIN SELECT RAISE(ABORT, 'test failure'); END;",
+            )
+            .unwrap();
+        assert!(db
+            .set_many(&[("admin_password_hash", "new"), ("site_name", "test")], Some(("next", i64::MAX)))
+            .is_err());
+        assert_eq!(db.get("admin_password_hash").as_deref(), Some("old"));
+        assert!(db.session_valid("current"));
+        assert!(!db.session_valid("next"));
+    }
+
     /// The reports' writes share one commit: until it, only the writer sees
     /// them, and a hub closing commits what is open rather than rolling it back.
     #[test]
@@ -3440,7 +3506,9 @@ mod tests {
         db.insert_metric(id, 60, &serde_json::json!({"cpu": 1.0})).unwrap();
         db.accumulate(id, "boot", (100, 0), Local::now(), None).unwrap();
         let other = read_only(&scratch.0).unwrap();
-        assert_eq!(rows(&other), 0, "not yet committed");
+        assert!(db.lookup("public_page").unwrap().is_none());
+        assert!(!db.session_valid("visitor"));
+        assert_eq!(rows(&other), 0, "viewers must not commit agent writes");
         assert_eq!(rows(&db.current()), 1, "the writer reads its own batch");
         db.commit_batch();
         assert_eq!(rows(&other), 1);
@@ -3545,6 +3613,10 @@ mod tests {
         let db = Db::open(&scratch.0).unwrap();
         let kept =
             db.create_node(&Node { name: "backed-up".into(), ..Default::default() }, "token-kept").unwrap();
+        db.create_session("old-session", i64::MAX).unwrap();
+        db.set("origin_cdn_only", "on").unwrap();
+        db.set("register_key", "old-key").unwrap();
+        db.set("register_until", "123").unwrap();
         db.backup_into(&copy).unwrap();
         #[cfg(unix)]
         {
@@ -3563,7 +3635,12 @@ mod tests {
             db.create_node(&Node { name: "after".into(), ..Default::default() }, "token-after").unwrap();
 
         db.check_backup(&copy).unwrap();
+        assert!(db.session_valid("old-session"), "preparation touches only the uploaded copy");
         db.restore_from(&copy).unwrap();
+        assert!(!db.session_valid("old-session"));
+        assert_eq!(db.get("origin_cdn_only").as_deref(), Some("off"));
+        assert_eq!(db.get("register_key").as_deref(), Some(""));
+        assert_eq!(db.get("register_until").as_deref(), Some("0"));
         let back = db.nodes().unwrap();
         assert_eq!(back.len(), 1);
         assert_eq!((back[0].name.as_str(), back[0].token.as_str()), ("backed-up", "token-kept"));

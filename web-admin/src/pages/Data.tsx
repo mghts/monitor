@@ -171,7 +171,7 @@ export function Data() {
       {pending && (
         <ConfirmDialog
           title="用备份覆盖当前数据？"
-          description={`将用 ${pending.name}（${bytes(pending.size)}）覆盖当前节点、设置和历史记录。此操作无法撤销。`}
+          description={`将用 ${pending.name}（${bytes(pending.size)}）覆盖当前节点、设置和历史记录，无法撤销。应急密码和节点凭证将恢复到备份时的状态。注册窗口和「源站只允许 CDN 访问」将关闭，其他设备须重新登录。`}
           confirmLabel={busy !== "restore" ? "确认恢复" : applying ? "正在校验并恢复…" : `已上传 ${bytes(sent)} / ${bytes(pending.size)}`}
           busy={!!busy}
           locked={applying}

@@ -157,6 +157,18 @@ case "$SERVER" in
 *://*) SERVER=$(lower_scheme "$SERVER") ;;
 *) SERVER="$SCHEME://$SERVER" ;;
 esac
+# OpenRC sources agent.env as root. Only write literal URL and credential
+# characters, including for values returned by a proxy during registration.
+case "$SERVER" in
+*[!A-Za-z0-9.:_~%/\[\]-]*) echo "invalid server URL" >&2; exit 2 ;;
+esac
+check_credential() {
+	case "$1" in
+	*[!A-Za-z0-9_-]*) echo "invalid monitor credential" >&2; exit 2 ;;
+	esac
+}
+check_credential "$TOKEN"
+check_credential "$REGISTER"
 # The agent already refuses plaintext ws:// to a remote hub, since the token
 # would travel in the clear. The same address fetches the binary about to run as
 # root here, so the same rule applies: over plain HTTP anyone on the path can
@@ -171,19 +183,20 @@ esac
 # matches an address rather than a prefix: `127.evil.com` is a registered name
 # resolving wherever its owner points it, and reading it as loopback would hand
 # this plaintext channel to that owner.
-HOST="${SERVER#*://}"
-HOST="${HOST%%/*}"
-# RFC 3986 places userinfo before the host, so `127.0.0.1:28080@evil.example.com`
-# leaves a loopback address where the test below looks while curl, which parses
-# the URL correctly, fetches from the owner of that name -- over plain HTTP, with
-# the bytes installed 0755 and started as root a few lines below. A hub address
-# never requires userinfo; the agent's own ws_url rejects it as well.
-case "$HOST" in
-*@*) echo "server URL must not contain '@': the host is whatever follows it" >&2; exit 2 ;;
-esac
-case "$HOST" in
-"["*) HOST="${HOST#\[}"; HOST="${HOST%%]*}" ;;
-*) HOST="${HOST%%:*}" ;;
+authority="${SERVER#*://}"
+authority="${authority%%/*}"
+# Validate the entire authority before deciding whether the host is local.
+# This also rejects userinfo and malformed ports when --binary skips curl.
+printf '%s\n' "$authority" | LC_ALL=C grep -Eq '^([A-Za-z0-9._-]+|\[[0-9a-fA-F:.]+\])(:[0-9]+)?$' ||
+	{ echo "invalid server host or port" >&2; exit 2; }
+case "$authority" in
+*"]") HOST="${authority#\[}"; HOST="${HOST%\]}" ;;
+*:*)
+	port="${authority##*:}"
+	[ "$port" -ge 1 ] && [ "$port" -le 65535 ] || { echo "invalid server port" >&2; exit 2; }
+	HOST="${authority%:*}"
+	HOST="${HOST#\[}"; HOST="${HOST%\]}" ;;
+*) HOST="$authority" ;;
 esac
 # A full dotted quad in 127/8 and nothing shorter, matching what the agent's
 # is_loopback() accepts, since Rust's IpAddr parser accepts nothing shorter
@@ -198,7 +211,11 @@ esac
 case "$HOST" in
 localhost | ::1) LOCAL=1 ;;
 *[!0-9.]* | *.*.*.*.*) LOCAL="" ;;
-127.[0-9]*.[0-9]*.[0-9]*) LOCAL=1 ;;
+127.[0-9]*.[0-9]*.[0-9]*)
+	LOCAL=$(printf '%s\n' "$HOST" | awk -F. 'NF == 4 {
+		for (i = 2; i <= 4; i++) if ($i > 255 || $i ~ /^0[0-9]/) exit
+		print 1
+	}') ;;
 *) LOCAL="" ;;
 esac
 case "$SERVER" in
@@ -331,7 +348,8 @@ else
 	TRIES=0
 	while :; do
 		RC=0 WHY=""
-		OUT=$(curl -sSL --max-time 300 -w '%{http_code} %{size_download}' "$URL" -o "$TMP") || RC=$?
+		OUT=$(curl -q -sSL --globoff --proto '=http,https' --proto-redir '=https' \
+			--max-time 300 -w '%{http_code} %{size_download}' "$URL" -o "$TMP") || RC=$?
 		CODE=${OUT% *} GOT=${OUT#* }
 		case "$RC:$CODE:$GOT" in
 		0:503:*) WHY="the hub is busy relaying to other machines" ;;
@@ -413,11 +431,14 @@ if [ -z "$TOKEN" ]; then
 	# curl sends no header at all for an empty $HELD. The status follows the body
 	# on a line of its own, so a refusal shows the hub's own reason: a closed
 	# window, a lockout and a database error share one exit status under --fail.
-	# A request that got no response stops here, with curl's own message. The
-	# name travels on stdin: as an
-	# argument, one beginning with @ would be read as a file to send.
-	REPLY=$(printf '%s' "$NAME" | curl -sS --max-time 30 -w '\n%{http_code}' -H "Authorization: Bearer $REGISTER" \
-		-H "X-Node-Token: $HELD" --data-binary @- "${SERVER%/}/api/agent/register") || exit 1
+	# A request that got no response stops here, with curl's own message.
+	check_credential "$HELD"
+	# Keep credentials out of curl's argument list. The name is literal file
+	# content even if it begins with @.
+	printf '%s' "$NAME" >"$STAGE/node-name"
+	REPLY=$(printf 'Authorization: Bearer %s\nX-Node-Token: %s\n' "$REGISTER" "$HELD" |
+		curl -q -sS --globoff --max-time 30 -w '\n%{http_code}' -H @- \
+		--data-binary "@$STAGE/node-name" "${SERVER%/}/api/agent/register") || exit 1
 	CODE=$(printf '%s\n' "$REPLY" | tail -n 1)
 	TOKEN=$(printf '%s\n' "$REPLY" | sed '$d')
 	if [ "$CODE" != 200 ]; then
@@ -428,6 +449,7 @@ if [ -z "$TOKEN" ]; then
 		exit 1
 	fi
 	[ -n "$TOKEN" ] || { echo "the hub answered without a token" >&2; exit 1; }
+	check_credential "$TOKEN"
 	if [ "$TOKEN" = "$HELD" ]; then
 		echo "this machine is already registered; keeping its token and the name the panel shows"
 	elif [ -n "$HELD" ]; then
@@ -527,6 +549,9 @@ fi
 if [ -f "$SERVICE_FILE" ]; then
 	cp -p "$SERVICE_FILE" "$STAGE/service.old"
 fi
+if [ -f "$ENV_FILE" ]; then
+	cp -p "$ENV_FILE" "$STAGE/agent.env.old"
+fi
 
 # Stop an agent already running here before replacing its binary. The service
 # name is fixed, so a reinstall could never start a second copy, but without this
@@ -563,6 +588,7 @@ not_started() {
 	if [ -f "$BIN.old" ]; then
 		mv -f "$BIN.old" "$BIN"
 		[ ! -f "$STAGE/service.old" ] || mv -f "$STAGE/service.old" "$SERVICE_FILE"
+		[ ! -f "$STAGE/agent.env.old" ] || mv -f "$STAGE/agent.env.old" "$ENV_FILE"
 		if [ "$INIT" = openrc ]; then
 			rc-service monitor-agent restart >/dev/null 2>&1
 		else

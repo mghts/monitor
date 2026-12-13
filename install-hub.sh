@@ -108,7 +108,7 @@ check_self() {
 	# the menu's other entries do not. A release published before the script
 	# was an asset carries no line for it.
 	want=""
-	if curl -fsSL --max-time 30 "$base/sha256sums.txt" -o "$self/sums" 2>/dev/null; then
+	if curl -q -fsSL --proto '=https' --proto-redir '=https' --max-time 30 "$base/sha256sums.txt" -o "$self/sums" 2>/dev/null; then
 		want="$(sed -n 's/^\([0-9a-f]\{64\}\)  *install-hub.sh$/\1/p' "$self/sums")"
 	fi
 	if [ -z "$want" ] || [ "$(sha256sum "$0" | cut -d' ' -f1)" = "$want" ]; then
@@ -118,7 +118,7 @@ check_self() {
 	fi
 
 	warn "这份脚本不是最新发布的那一版，先换成新的"
-	curl -fsSL --max-time 30 "$base/install-hub.sh" -o "$self/new" || die "新脚本下载失败：$base/install-hub.sh"
+	curl -q -fsSL --proto '=https' --proto-redir '=https' --max-time 30 "$base/install-hub.sh" -o "$self/new" || die "新脚本下载失败：$base/install-hub.sh"
 	[ "$(sha256sum "$self/new" | cut -d' ' -f1)" = "$want" ] || die "新脚本校验不通过，已丢弃，$0 未改动"
 	# Written through the existing file, which keeps its mode and owner. The shell
 	# reads nothing further from it: exec follows.
@@ -287,7 +287,7 @@ install_hub() {
 	# contains no tag -- so this must not follow redirects. A missing asset still
 	# redirects, so the download below is what catches an architecture that was
 	# never published.
-	tag="$(curl -fsSI -o /dev/null -w '%{redirect_url}' "$base/$asset" 2>/dev/null |
+	tag="$(curl -q -fsSI --proto '=https' --max-time 30 -o /dev/null -w '%{redirect_url}' "$base/$asset" 2>/dev/null |
 		sed -n 's#.*/download/\([^/]*\)/.*#\1#p')" || true
 	[ -n "$tag" ] || die "查不到最新发布版；GitHub 不可达，或还没有任何发布"
 	ok "版本" "$tag"
@@ -302,7 +302,7 @@ install_hub() {
 	unit_new=""
 	trap 'rm -rf "$stage"; [ -z "$unit_new" ] || rm -f "$unit_new"' EXIT
 	rc=0
-	curl -fsSL --max-time 300 "$base/$asset" -o "$stage/$asset" || rc=$?
+	curl -q -fsSL --proto '=https' --proto-redir '=https' --max-time 300 "$base/$asset" -o "$stage/$asset" || rc=$?
 	# 23 is curl's write error.
 	[ "$rc" != 23 ] || die "写入新版本失败，磁盘可能满了；运行中的 hub 没有动"
 	[ "$rc" = 0 ] || die "二进制下载失败：$base/$asset"
@@ -310,7 +310,7 @@ install_hub() {
 
 	# Verified against the release's own checksum file, so a truncated transfer or
 	# a substituted asset is caught before anything lands in /opt/monitor.
-	curl -fsSL --max-time 30 "$base/sha256sums.txt" -o "$stage/sums" ||
+	curl -q -fsSL --proto '=https' --proto-redir '=https' --max-time 30 "$base/sha256sums.txt" -o "$stage/sums" ||
 		die "校验文件下载失败"
 	want="$(sed -n "s/^\([0-9a-f]\{64\}\)  *$asset\$/\1/p" "$stage/sums")"
 	[ -n "$want" ] || die "sha256sums.txt 里没有 $asset 这一项"
@@ -621,10 +621,13 @@ if [ -n "$SITE" ]; then
 	*/*) die "--site 后面不能带路径，只要 https://域名[:端口]：$SITE" ;;
 	*@*) die "--site 里不能带用户名：$SITE" ;;
 	"["*) die "--site 必须是域名，不能是 IP 地址：$SITE" ;;
+	*[!A-Za-z0-9._:-]*) die "--site 含有非法字符，请使用 ASCII 域名或 Punycode" ;;
+	*:*) check_port "${rest#*:}" ;;
 	esac
 	# A port is permitted; what precedes it must be a name rather than an
 	# address.
-	case "${rest%%:*}" in
+	host=$(printf '%s' "${rest%%:*}" | tr 'A-Z' 'a-z')
+	case "${host%.}" in
 	"" | localhost | *.localhost) die "--site 必须是一个域名：$SITE" ;;
 	*[!0-9.]*) ;;
 	*) die "--site 必须是域名而不是 IP 地址：$SITE" ;;

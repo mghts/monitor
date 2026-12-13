@@ -45,11 +45,21 @@ impl FromRequestParts<Shared> for Admin {
 /// body (`no-cors`, no preflight) and the cookie goes along, which suffices for
 /// a token reset or a vacuum. Browsers name where a request came from in
 /// `Sec-Fetch-Site`; only `same-origin` is the panel itself. The header is
-/// absent from a client that is not a browser, from a browser too old to send
-/// it, and from every browser on a plain-http address other than loopback; the
-/// last two are not told apart from the panel.
+/// absent from some browsers and proxies. Fall back to Origin or Referer
+/// there, while retaining clients without any browser headers.
 fn from_other_origin(headers: &HeaderMap) -> bool {
-    headers.get("sec-fetch-site").is_some_and(|site| site != "same-origin")
+    if let Some(site) = headers.get("sec-fetch-site") {
+        return site != "same-origin";
+    }
+    let Some(source) = headers.get(header::ORIGIN).or_else(|| headers.get(header::REFERER)) else {
+        return false;
+    };
+    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else { return true };
+    let Some(url) = source.to_str().ok().and_then(|s| reqwest::Url::parse(s).ok()) else { return true };
+    let scheme = crate::forwarded_proto(headers).unwrap_or("http");
+    !matches!(scheme, "http" | "https")
+        || !reqwest::Url::parse(&format!("{scheme}://{host}"))
+            .is_ok_and(|target| target.origin() == url.origin())
 }
 
 fn cross_site_write(method: &Method, headers: &HeaderMap) -> bool {
@@ -62,7 +72,17 @@ pub async fn same_origin_writes(request: Request, next: Next) -> Response {
     if cross_site_write(request.method(), request.headers()) {
         return answer(StatusCode::FORBIDDEN, "请求来自其他网站，已拒绝");
     }
-    next.run(request).await
+    let api = request.uri().path().starts_with("/api/");
+    let mut response = next.run(request).await;
+    // Panel reads use a cookie, so a cache cannot rely on Authorization
+    // being present to recognize a private answer. Preserve stricter policies.
+    if api {
+        response
+            .headers_mut()
+            .entry(header::CACHE_CONTROL)
+            .or_insert(header::HeaderValue::from_static("no-store"));
+    }
+    response
 }
 
 /// Marks a response whose text was written for the reader; see [`plain_errors`].
@@ -624,7 +644,7 @@ pub async fn metrics(
     }
     // After the two point lookups above, so an unauthorised caller is told so
     // rather than asked to retry later.
-    let Ok(_permit) = HISTORY_GATE.try_acquire() else {
+    let Ok(permit) = HISTORY_GATE.try_acquire() else {
         return answer(StatusCode::SERVICE_UNAVAILABLE, "查询历史的请求太多，稍后再试");
     };
     let hours = w.hours.clamp(1, app.db.retention_days() * 24);
@@ -635,10 +655,10 @@ pub async fn metrics(
     // within the window, and a worker thread blocked on that scan, or on the
     // reader while another request holds it, serves nothing else.
     //
-    // It is also what makes the gate above effective: the permit is held across
-    // an await, so exactly four callers are inside it at once rather than however
-    // many worker threads happen to exist.
+    // The blocking task can outlive a disconnected request. It owns the slot
+    // until both the scan and encoding have finished.
     let built = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         // Probe names accompany the samples they label, so the page needs no
         // second request. Names only: targets and assignments remain behind
         // `Admin`. Skipped when probes were not requested, since the resources tab
@@ -657,13 +677,21 @@ pub async fn metrics(
         // is read; inferred from the stamps instead, it would be missing for a
         // window holding a single point. The last point is the bucket still in
         // progress and holds only the minutes elapsed.
-        anyhow::Ok(json!({
-            "metrics": metrics, "ping": ping, "probes": probes, "loss": loss, "step": span.step,
-        }))
+        // Serialize the rows directly. json! would first copy each Value into
+        // a second tree, including every sample and probe name.
+        #[derive(Serialize)]
+        struct History {
+            loss: Value,
+            metrics: Vec<Value>,
+            ping: Vec<Value>,
+            probes: Value,
+            step: i64,
+        }
+        anyhow::Ok(Json(History { metrics, ping, probes, loss, step: span.step }).into_response())
     })
     .await;
     match built.map_err(|e| anyhow::anyhow!(e)).and_then(|r| r) {
-        Ok(body) => Json(body).into_response(),
+        Ok(response) => response,
         Err(e) => fail(e),
     }
 }
@@ -912,11 +940,13 @@ pub async fn live_ws(
     let Ok(slot) = stream_slot(session.as_deref()) else {
         return answer(StatusCode::SERVICE_UNAVAILABLE, "同时在线的访客太多，请稍后再试");
     };
-    upgrade.read_buffer_size(SOCKET_BUFFER).max_message_size(MAX_FRAME).on_upgrade(move |socket| async move {
-        // Held until the stream ends.
-        let _slot = slot;
-        stream_live(app, socket, session, stream.gzip.is_some()).await
-    })
+    upgrade.read_buffer_size(SOCKET_BUFFER).max_frame_size(MAX_FRAME).max_message_size(MAX_FRAME).on_upgrade(
+        move |socket| async move {
+            // Held until the stream ends.
+            let _slot = slot;
+            stream_live(app, socket, session, stream.gzip.is_some()).await
+        },
+    )
 }
 
 async fn stream_live(app: Shared, mut socket: WebSocket, session: Option<String>, gzip: bool) {
@@ -997,7 +1027,14 @@ fn loopback_origin(origin: &str) -> bool {
 pub(crate) fn https_domain(site: &str) -> Option<reqwest::Url> {
     let url = reqwest::Url::parse(site).ok()?;
     (url.scheme() == "https"
-        && url.domain().is_some_and(|d| d != "localhost" && !d.ends_with(".localhost"))
+        && url.domain().is_some_and(|d| {
+            let d = d.strip_suffix('.').unwrap_or(d);
+            !d.is_empty()
+                && d != "localhost"
+                && !d.ends_with(".localhost")
+                && d.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+        })
+        && url.port() != Some(0)
         && url.username().is_empty()
         && url.password().is_none()
         && url.path() == "/"
@@ -1274,13 +1311,13 @@ pub async fn create_node(
 ///
 /// Provisioning a batch of machines takes minutes, and the window expires on its
 /// own rather than depending on someone returning to close it.
-const REGISTER_WINDOW: i64 = 3600;
+pub(crate) const REGISTER_WINDOW: i64 = 3600;
 
 /// How many nodes one window may register.
 ///
 /// Without it, whoever holds the key for the hour could fill the node table. A
 /// hundred is well beyond a plausible batch and well short of a problem.
-const REGISTER_LIMIT: i64 = 100;
+pub(crate) const REGISTER_LIMIT: i64 = 100;
 
 /// The header in which `install.sh` sends the token the machine already holds.
 const HELD_TOKEN: &str = "x-node-token";
@@ -1334,7 +1371,7 @@ pub async fn agent_register(
     // token whose node was deleted, or which was reissued, falls through.
     if let Some(held) = headers.get(HELD_TOKEN).and_then(|v| v.to_str().ok()).filter(|t| !t.is_empty()) {
         match app.db.node_by_token(held) {
-            Ok(Some(_)) => return held.to_owned().into_response(),
+            Ok(Some(_)) => return ([(header::CACHE_CONTROL, "no-store")], held.to_owned()).into_response(),
             Ok(None) => {}
             // Read as "no node", a failed lookup would register a second node for
             // a machine whose node is intact.
@@ -1358,17 +1395,6 @@ pub async fn agent_register(
         app.registrations.record_failure(ip);
         return closed();
     }
-    match app.db.nodes_created_since(until - REGISTER_WINDOW) {
-        Ok(n) if n >= REGISTER_LIMIT => {
-            return answer(
-                StatusCode::FORBIDDEN,
-                "this window has registered enough nodes; open a new window from the panel's node list",
-            )
-        }
-        Err(e) => return script_fail(e),
-        Ok(_) => {}
-    }
-
     // The name comes from a machine not yet vouched for, and is shown to every
     // visitor until the operator renames the node. Trimmed last: a name made of
     // markup characters and spaces must come out empty, not as a blank, and
@@ -1382,11 +1408,16 @@ pub async fn agent_register(
         Err(e) => return script_fail(e),
     };
     let token = random_token();
-    match app.db.create_node(&node, &token) {
-        Ok(_) => {
+    match app.db.register_node(&node, &token, &key, until) {
+        Ok(db::Registration::Closed) => closed(),
+        Ok(db::Registration::Full) => answer(
+            StatusCode::FORBIDDEN,
+            "this window has registered enough nodes; open a new window from the panel's node list",
+        ),
+        Ok(db::Registration::Created) => {
             app.registrations.clear(ip);
             invalidate_snapshot(&app);
-            token.into_response()
+            ([(header::CACHE_CONTROL, "no-store")], token).into_response()
         }
         Err(e) => script_fail(e),
     }
@@ -1407,7 +1438,7 @@ pub async fn open_register(_: Admin, State(app): State<Shared>, headers: HeaderM
     }
     let key = random_token();
     let until = (Utc::now().timestamp() + REGISTER_WINDOW).to_string();
-    match app.db.set("register_key", &key).and_then(|()| app.db.set("register_until", &until)) {
+    match app.db.set_many(&[("register_key", &key), ("register_until", &until)], None) {
         Ok(()) => Json(json!({"register_key": key, "register_left": REGISTER_WINDOW})).into_response(),
         Err(e) => fail(e),
     }
@@ -1435,8 +1466,8 @@ const REGISTER_SKEW: i64 = 300;
 /// time, read before NTP corrects it -- and counts as closed: taken at face
 /// value, a window opened eight hours fast would admit the key for nine hours
 /// once the clock is corrected.
-fn left_of(until: i64, now: i64) -> i64 {
-    let left = until - now;
+pub(crate) fn left_of(until: i64, now: i64) -> i64 {
+    let left = until.saturating_sub(now);
     if left > REGISTER_WINDOW + REGISTER_SKEW {
         0
     } else {
@@ -1451,7 +1482,7 @@ fn register_until(app: &App) -> i64 {
 
 /// Closes the window early, before the hour elapses.
 pub async fn close_register(_: Admin, State(app): State<Shared>) -> Response {
-    match app.db.set("register_key", "").and_then(|()| app.db.set("register_until", "0")) {
+    match app.db.set_many(&[("register_key", ""), ("register_until", "0")], None) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => fail(e),
     }
@@ -1795,14 +1826,51 @@ pub const MAX_THEME: u64 = 32 * 1024 * 1024;
 /// One request of an upload: `total` is the whole file, `offset` where this piece
 /// belongs within it.
 ///
-/// There is no upload id, session or server-side bookkeeping: the state of an
-/// upload is the length of the file on disk. A piece continues an upload only if
-/// it begins exactly where the last ended, `offset = 0` truncates whatever an
-/// interrupted attempt left behind, and nothing is ever left to collect.
+/// The panel generates one id per file. Older clients omit it and can
+/// still send a sequential upload.
 #[derive(Deserialize)]
 pub struct Chunk {
     offset: u64,
     total: u64,
+    upload: Option<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct Upload {
+    active: tokio::sync::Mutex<Option<(Option<String>, u64)>>,
+}
+
+impl Upload {
+    /// A rename alone cannot prevent an already open handle writing to the
+    /// renamed file. Keep the slot from open through close and publication.
+    async fn piece(
+        &self,
+        path: &std::path::Path,
+        destination: &std::path::Path,
+        chunk: &Chunk,
+        max: u64,
+        body: axum::body::Body,
+    ) -> Result<u64, anyhow::Error> {
+        let Ok(mut active) = self.active.try_lock() else {
+            refuse!("另一个分片正在上传，请稍后重试");
+        };
+        if chunk.upload.as_ref().is_some_and(|id| id.is_empty() || id.len() > 64) {
+            refuse!("上传标识格式不对");
+        }
+        if chunk.offset == 0 {
+            *active = None;
+        } else if !active.as_ref().is_some_and(|(id, total)| *id == chunk.upload && *total == chunk.total) {
+            refuse!("这次上传已中断或被替换，请从头开始");
+        }
+        let received = receive(path, chunk, max, body).await?;
+        if received == chunk.total {
+            *active = None;
+            std::fs::rename(path, destination)?;
+        } else {
+            *active = Some((chunk.upload.clone(), chunk.total));
+        }
+        Ok(received)
+    }
 }
 
 /// Appends one piece to `path`, returning the file's length afterwards; the
@@ -1814,11 +1882,16 @@ pub struct Chunk {
 /// ponytail: strictly sequential, one round trip per chunk. Concurrent pieces
 /// would require pwrite, a commit step and a hash to prove there are no gaps,
 /// and would save about a second on a 6.7 MB backup.
-async fn receive(path: &str, chunk: &Chunk, max: u64, body: axum::body::Body) -> Result<u64, anyhow::Error> {
+async fn receive(
+    path: &std::path::Path,
+    chunk: &Chunk,
+    max: u64,
+    body: axum::body::Body,
+) -> Result<u64, anyhow::Error> {
     if chunk.total == 0 || chunk.total > max {
         refuse!("文件必须在 1 字节到 {} MiB 之间", max / 1024 / 1024);
     }
-    if chunk.offset > chunk.total {
+    if chunk.offset >= chunk.total {
         refuse!("分片位置越过了文件末尾");
     }
 
@@ -1881,6 +1954,9 @@ async fn append(
         }
         file.write_all(&piece)?;
     }
+    if received == 0 {
+        refuse!("上传的分片为空");
+    }
     Ok(received)
 }
 
@@ -1942,11 +2018,28 @@ pub async fn db_backup(_: Admin, State(app): State<Shared>) -> Response {
     }
 }
 
+fn account_change(
+    app: &App,
+    headers: &HeaderMap,
+) -> Result<tokio::sync::OwnedMutexGuard<()>, (StatusCode, &'static str)> {
+    let guard = app
+        .account_change
+        .clone()
+        .try_lock_owned()
+        .map_err(|_| (StatusCode::CONFLICT, "正在更改密码或恢复备份，请稍后重试"))?;
+    // The Admin extractor runs before the body is read. Another change
+    // may already have invalidated that session while this request waited.
+    if current_session(headers).is_some_and(|hash| !app.db.session_valid(&hash)) {
+        return Err((StatusCode::UNAUTHORIZED, "登录已失效，请重新登录"));
+    }
+    Ok(guard)
+}
+
 /// Replaces the live database with an uploaded backup, one chunk per request.
 ///
 /// The upload streams to a file beside the database and is validated in full
-/// before a single page is copied; see `Db::check_backup`. Afterwards every
-/// session in the restored file is dropped and the caller is issued a new one: a
+/// before a single page is copied; see `Db::check_backup`. Old sessions are
+/// stripped from the upload and the caller is issued a new one: a
 /// backup carries the session rows it held when taken, and restoring it must not
 /// revive logged-out sessions.
 pub async fn db_restore(
@@ -1956,42 +2049,19 @@ pub async fn db_restore(
     headers: HeaderMap,
     body: axum::body::Body,
 ) -> Response {
-    // One fixed path, which is what allows the file's own length to constitute
-    // the entire protocol.
-    // ponytail: one upload in flight per hub. Two started simultaneously land on
-    // this same name, and equal-sized chunks align their offsets, so they splice
-    // rather than collide. The cost is a failed upload; distinguishing them would
-    // require the upload id the protocol deliberately omits.
-    let path = format!("{}.upload", app.db.file());
-    let received = match receive(&path, &chunk, MAX_RESTORE, body).await {
-        Ok(received) => received,
-        Err(e) => return fail(e),
+    let guard = match account_change(&app, &headers) {
+        Ok(guard) => guard,
+        Err((status, message)) => return answer(status, message),
     };
-    if received < chunk.total {
-        return Json(json!({"received": received})).into_response();
-    }
-
-    // Moved off the upload name before a byte is read. Splicing costs an upload;
-    // what it must not cost is the live database, which without this it could:
-    // the other upload would continue appending through its own handle while
-    // `check_backup` reads the file and the page copy follows, and SQLite cannot
-    // observe a write it did not make. A file that passed every gate would then
-    // be copied over in a different state. Afterwards the other upload's next
-    // chunk finds nothing and is told to restart, which is the error it already
-    // has for an upload that disappeared.
-    //
-    // ponytail: the rename itself is not covered by a test. What it changes is
-    // which path is open during the read, and reaching that would require a
-    // second upload landing inside the copy. What is verified afterwards is that
-    // neither name is left behind, in
-    // `a_finished_restore_leaves_no_scratch_file_behind`.
+    let path = format!("{}.upload", app.db.file());
     let source = scratch_path(&app, "restoring");
-    if let Err(e) = std::fs::rename(&path, &source) {
-        let _ = std::fs::remove_file(&path);
-        return fail(e);
+    match app.restore_upload.piece(path.as_ref(), source.as_ref(), &chunk, MAX_RESTORE, body).await {
+        Ok(received) if received < chunk.total => return Json(json!({"received": received})).into_response(),
+        Ok(_) => {}
+        Err(e) => return fail(e),
     }
 
-    match restore(&app, &source).await.and_then(|()| issue_session(&app, &headers)) {
+    match restore(&app, &source, guard).await.and_then(|_guard| issue_session(&app, &headers)) {
         Ok(cookie) => with_cookies(Json(json!({"ok": true})), [cookie]),
         Err(e) => fail(e),
     }
@@ -2001,7 +2071,11 @@ pub async fn db_restore(
 /// when the client disconnects, as a proxy's read timeout does on a large
 /// restore, and shutdown drops it after `DRAIN`; a blocking task runs to the end
 /// either way, so the copy cannot complete without the cleanup that follows it.
-async fn restore(app: &Shared, source: &str) -> Result<(), anyhow::Error> {
+async fn restore(
+    app: &Shared,
+    source: &str,
+    guard: tokio::sync::OwnedMutexGuard<()>,
+) -> Result<tokio::sync::OwnedMutexGuard<()>, anyhow::Error> {
     let (app, source) = (app.clone(), source.to_owned());
     tokio::task::spawn_blocking(move || {
         let outcome = app.db.check_backup(&source).and_then(|()| app.db.restore_from(&source));
@@ -2016,17 +2090,16 @@ async fn restore(app: &Shared, source: &str) -> Result<(), anyhow::Error> {
         // The handler that would report it may be gone, and the panel then shows
         // a failure; this line is the record that the database was replaced.
         info!("database restored from an uploaded backup");
-        // A statement about where this hub is reachable from, which the file
-        // cannot carry to a different machine; the operator confirms it again.
-        app.db.set("origin_cdn_only", "off")?;
         // Agents authenticate at the handshake, and the tokens they hold may now
         // belong to different nodes, or to none. Dropping the senders ends those
         // loops; each reconnects against the restored database.
         app.agents.write().unwrap_or_else(|e| e.into_inner()).clear();
         // Held readings belong to the database just replaced.
         app.readings.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        // Upgrade offers and poll records are also keyed by the old node ids.
+        *db::lock(&app.upgrades) = Default::default();
         invalidate_snapshot(&app);
-        app.db.drop_all_sessions()
+        Ok(guard)
     })
     .await?
 }
@@ -2063,24 +2136,11 @@ pub async fn upload_theme(
     body: axum::body::Body,
 ) -> Response {
     let path = app.themes.join(".upload.tar.gz");
-    let name = path.to_string_lossy().into_owned();
-    let received = match receive(&name, &chunk, MAX_THEME, body).await {
-        Ok(received) => received,
-        Err(e) => return fail(e),
-    };
-    if received < chunk.total {
-        return Json(json!({"received": received})).into_response();
-    }
-
-    // Moved off the shared upload name for the same reason as the restore path: a
-    // second upload landing on it could continue writing while this archive is
-    // read, leaving the unpacker reading a file changed beneath it. Named so
-    // `valid_short` still rejects it, keeping a partial archive out of the theme
-    // list.
     let source = app.themes.join(format!(".installing-{}.tar.gz", &random_token()[..16]));
-    if let Err(e) = std::fs::rename(&path, &source) {
-        let _ = std::fs::remove_file(&path);
-        return fail(e);
+    match app.theme_upload.piece(&path, &source, &chunk, MAX_THEME, body).await {
+        Ok(received) if received < chunk.total => return Json(json!({"received": received})).into_response(),
+        Ok(_) => {}
+        Err(e) => return fail(e),
     }
 
     // Off the runtime: gunzip plus a few thousand small writes. The archive is
@@ -2590,14 +2650,24 @@ fn setting_error(app: &App, key: &str, value: &Value) -> Option<String> {
         // here; over http:// anyone on the path between the hub and the mirror
         // chooses that binary, while the node still sees a valid TLS connection to
         // the hub.
-        "github_proxy" if !(value.is_empty() || value.starts_with("https://")) => {
+        "github_proxy"
+            if !value.is_empty()
+                && (!value.starts_with("https://")
+                    || !reqwest::Url::parse(value).is_ok_and(|u| {
+                        u.scheme() == "https"
+                            && u.host().is_some()
+                            && u.query().is_none()
+                            && u.fragment().is_none()
+                    })) =>
+        {
             Some("GitHub 代理必须以 https:// 开头：agent 程序经它下载，再安装到每个节点".into())
         }
         "favicon" | "touch_icon" if !value.is_empty() => {
             crate::frontend::site_icon(value).err().map(Into::into)
         }
-        "admin_password" if value.len() < 12 => Some("密码至少 12 位".into()),
+        "admin_password" if value.chars().count() < 12 => Some("密码至少 12 位".into()),
         "admin_password" => None,
+        "public_page" if !matches!(value, "on" | "off") => Some("公开状态页只能是 on 或 off".into()),
         "origin_cdn_only" if !matches!(value, "" | "on" | "off") => {
             Some("源站只允许 CDN 访问：取值是 on 或 off".into())
         }
@@ -2625,30 +2695,35 @@ pub async fn save_settings(
             return bad(&message);
         }
     }
-    // Set when the password changed: the change signs every session out, and the
-    // caller receives a replacement rather than being logged out by it.
-    let mut reissued = String::new();
-    for (key, value) in map {
-        let value = value.as_str().unwrap_or_default();
-        if key == "admin_password" {
-            match hash_password(value).and_then(|h| {
-                app.db.replace_password(&h)?;
-                issue_session(&app, &headers)
-            }) {
-                Ok(cookie) => reissued = cookie,
-                Err(e) => return fail(e),
-            }
-            continue;
-        }
-        let saved = match key.as_str() {
-            "github_allowed_users" => app.db.set_github_allowed(value),
-            _ => app.db.set(key, crate::notify::stored(key, value)),
+    let mut updates = Vec::with_capacity(map.len());
+    let mut replacement = None;
+    let password_hash;
+    let _guard;
+    if let Some(password) = map.get("admin_password").and_then(Value::as_str) {
+        let guard = match account_change(&app, &headers) {
+            Ok(guard) => guard,
+            Err((status, message)) => return answer(status, message),
         };
-        if let Err(e) = saved {
-            return fail(e);
+        let password = password.to_owned();
+        (password_hash, _guard) =
+            match tokio::task::spawn_blocking(move || (hash_password(&password), guard)).await {
+                Ok((Ok(hash), guard)) => (hash, guard),
+                Ok((Err(e), _)) => return fail(e),
+                Err(e) => return fail(e),
+            };
+        updates.push(("admin_password_hash", password_hash.as_str()));
+        replacement = Some(crate::auth::NewSession::new(&app, &headers));
+    }
+    for (key, value) in map {
+        if key != "admin_password" {
+            updates.push((key.as_str(), crate::notify::stored(key, value.as_str().unwrap_or_default())));
         }
     }
-    with_cookies(Json(json!({"ok": true})), [reissued])
+    let session = replacement.as_ref().map(|s| (s.hash.as_str(), s.expires));
+    if let Err(e) = app.db.set_many(&updates, session) {
+        return fail(e);
+    }
+    with_cookies(Json(json!({"ok": true})), [replacement.map(|s| s.cookie).unwrap_or_default()])
 }
 
 #[cfg(test)]
@@ -2695,6 +2770,23 @@ mod tests {
         assert!(from_other_origin(&from("same-site")));
         assert!(!from_other_origin(&from("same-origin")));
         assert!(!from_other_origin(&HeaderMap::new()));
+        let mut legacy = HeaderMap::new();
+        legacy.insert(header::HOST, "hub.example.org:8443".parse().unwrap());
+        legacy.insert("x-forwarded-proto", "https".parse().unwrap());
+        legacy.insert(header::REFERER, "https://hub.example.org:8443/admin".parse().unwrap());
+        assert!(!from_other_origin(&legacy));
+        for origin in [
+            "null",
+            "https://sibling.example.org:8443",
+            "https://hub.example.org",
+            "http://hub.example.org:8443",
+        ] {
+            legacy.insert(header::ORIGIN, origin.parse().unwrap());
+            assert!(cross_site_write(&Method::POST, &legacy), "{origin}");
+            assert!(from_other_origin(&legacy), "also applies to stream_viewer");
+        }
+        legacy.insert(header::ORIGIN, "https://hub.example.org:8443".parse().unwrap());
+        assert!(!from_other_origin(&legacy));
     }
 
     fn app() -> App {
@@ -2801,6 +2893,9 @@ mod tests {
             "https://monitor.example.com/path",
             "https://localhost",
             "https://hub.localhost",
+            "https://hub.localhost.",
+            "https://bad;host.example",
+            "https://hub.example:0",
         ] {
             assert!(https_domain(site).is_none());
             assert_eq!(provisioning_allowed(&app_with_site(site), &good), Err(PROVISIONING_DENIED), "{site}");
@@ -2969,8 +3064,8 @@ mod tests {
     async fn a_chunk_continues_an_upload_only_where_the_last_one_ended() {
         let tmp = crate::TempDir::new("chunk");
         let path = tmp.0.join("upload");
-        let path = path.to_str().unwrap();
-        let piece = |offset, total| Chunk { offset, total };
+        let path = path.as_path();
+        let piece = |offset, total| Chunk { offset, total, upload: None };
         let body = |bytes: &'static [u8]| axum::body::Body::from(bytes);
 
         // Two pieces in order, with the length indicating where the next begins.
@@ -2995,12 +3090,27 @@ mod tests {
         assert_eq!(std::fs::read(path).unwrap(), b"hi");
     }
 
-    /// Both scratch names a restore uses sit beside the live database, and one left
-    /// behind is what the next upload fails on: `receive` refuses a first chunk
-    /// that does not align with an existing file.
-    ///
-    /// This does not cover the rename in `db_restore`, which changes which path is
-    /// open during the copy and would require a second upload landing inside it.
+    #[tokio::test]
+    async fn competing_uploads_cannot_write_each_others_chunks() {
+        let tmp = crate::TempDir::new("upload");
+        let path = tmp.0.join("partial");
+        let dest = tmp.0.join("finished");
+        let slot = Upload::default();
+        let piece = |offset, id: &str| Chunk { offset, total: 4, upload: Some(id.into()) };
+        let body = |s: &'static str| axum::body::Body::from(s);
+        let lock = slot.active.lock().await;
+        assert!(slot.piece(&path, &dest, &piece(0, "a"), 10, body("aa")).await.is_err());
+        drop(lock);
+        slot.piece(&path, &dest, &piece(0, "a"), 10, body("aa")).await.unwrap();
+        slot.piece(&path, &dest, &piece(0, "b"), 10, body("bb")).await.unwrap();
+        assert!(slot.piece(&path, &dest, &piece(2, "a"), 10, body("aa")).await.is_err());
+        assert!(slot.piece(&path, &dest, &piece(2, "b"), 10, body("")).await.is_err());
+        slot.piece(&path, &dest, &piece(2, "b"), 10, body("cc")).await.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"bbcc");
+        assert!(!path.exists());
+    }
+
+    /// A restore must release both scratch names.
     /// It covers the part that outlives the request, which is what a later edit
     /// could silently drop: once with the answer awaited, and once with the
     /// handler dropped right after the copy starts, as a client disconnecting or a
@@ -3031,7 +3141,7 @@ mod tests {
                 db_restore(
                     Admin,
                     State(app.clone()),
-                    Query(Chunk { offset, total }),
+                    Query(Chunk { offset, total, upload: None }),
                     HeaderMap::new(),
                     axum::body::Body::from(piece.to_vec()),
                 )
@@ -3051,7 +3161,7 @@ mod tests {
                 }
                 drop(last);
                 for _ in 0..500 {
-                    if !app.db.session_valid(&sha256("backed-up")) {
+                    if app.account_change.try_lock().is_ok() && !app.db.session_valid(&sha256("backed-up")) {
                         break;
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -4254,6 +4364,7 @@ mod tests {
 
         let issued = register(Some(&key), "  web-01\n").await;
         assert_eq!(issued.status(), StatusCode::OK);
+        assert_eq!(issued.headers()[header::CACHE_CONTROL], "no-store");
         let token = axum::body::to_bytes(issued.into_body(), usize::MAX).await.unwrap().to_vec();
         let token = String::from_utf8(token).unwrap();
         // The purpose of the route: what returned is a token an agent can connect
@@ -4361,6 +4472,18 @@ mod tests {
             let id = app.db.node_by_token(&token).unwrap().expect("token opens a node");
             assert_eq!(app.db.node(id).unwrap().unwrap().name, stored, "sent {sent:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_registration_in_flight_cannot_use_a_rotated_key() {
+        let app = std::sync::Arc::new(app());
+        open_register(Admin, State(app.clone()), panel_headers()).await;
+        let key = app.db.get("register_key").unwrap();
+        let until = register_until(&app);
+        open_register(Admin, State(app.clone()), panel_headers()).await;
+        let outcome = app.db.register_node(&Node::default(), "token", &key, until).unwrap();
+        assert!(matches!(outcome, db::Registration::Closed));
+        assert!(app.db.nodes().unwrap().is_empty());
     }
 
     /// The ceiling on the anonymous route: a leaked key cannot fill the table.
@@ -4647,6 +4770,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn overlapping_and_stale_password_changes_are_refused() {
+        let app = std::sync::Arc::new(app());
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, "monitor_session=first".parse().unwrap());
+        app.db.create_session(&sha256("first"), i64::MAX).unwrap();
+        let change = || {
+            save_settings(
+                Admin,
+                State(app.clone()),
+                headers.clone(),
+                Json(json!({"admin_password":"a-long-enough-password"})),
+            )
+        };
+        let guard = app.account_change.lock().await;
+        assert_eq!(change().await.status(), StatusCode::CONFLICT);
+        app.db.replace_password("replacement").unwrap();
+        drop(guard);
+        assert_eq!(change().await.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(app.db.get("admin_password_hash").as_deref(), Some("replacement"));
+    }
+
+    #[tokio::test]
     async fn changing_the_password_kills_other_sessions_but_not_the_caller() {
         let app = std::sync::Arc::new(app());
         let stale = random_token();
@@ -4836,6 +4981,7 @@ mod tests {
             ("favicon", png.as_str(), "data:image/png;base64,aGVsbG8="),
             ("touch_icon", png.as_str(), "data:text/html;base64,aGVsbG8="),
             ("origin_cdn_only", "on", "yes"),
+            ("public_page", "off", "false"),
         ] {
             assert_eq!(save(key, accepted).await.status(), StatusCode::OK, "{key}={accepted}");
             assert_eq!(save(key, refused).await.status(), StatusCode::BAD_REQUEST, "{key}={refused}");
@@ -4844,6 +4990,7 @@ mod tests {
         assert_eq!(save("favicon", "").await.status(), StatusCode::OK, "an empty icon clears it");
         assert_eq!(app.db.get("favicon").as_deref(), Some(""));
 
+        assert_eq!(save("admin_password", "只有四字").await.status(), StatusCode::BAD_REQUEST);
         assert_eq!(save("admin_password", "elevenchars").await.status(), StatusCode::BAD_REQUEST);
         assert!(app.db.get("admin_password_hash").is_none());
         assert_eq!(save("admin_password", "twelve-chars").await.status(), StatusCode::OK);

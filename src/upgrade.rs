@@ -87,12 +87,25 @@ impl Phase {
 impl Job {
     fn expire(&mut self, now: Instant) {
         let offers_expired = !self.paused && now >= self.offer_deadline;
+        let mut expired = false;
         for target in &mut self.nodes {
-            target.state = match target.state {
-                Phase::Waiting if offers_expired => Phase::Failed,
-                Phase::Active(until) if until <= now => Phase::Failed,
-                state => state,
-            };
+            if (offers_expired && target.state == Phase::Waiting)
+                || matches!(target.state, Phase::Active(until) if until <= now)
+            {
+                target.state = Phase::Failed;
+                expired = true;
+            }
+        }
+        if expired {
+            self.release_if_done();
+        }
+    }
+
+    // The panel keeps showing the last job, but after its last possible
+    // download there is no reason to retain a binary for every architecture.
+    fn release_if_done(&mut self) {
+        if !self.running() {
+            self.packages.clear();
         }
     }
 
@@ -129,7 +142,9 @@ impl Job {
             self.nodes.iter_mut().find(|t| t.id == node && matches!(t.state, Phase::Active(_)))
         {
             target.state = if updated { Phase::Complete } else { Phase::Failed };
-            if !updated {
+            if updated {
+                self.release_if_done();
+            } else {
                 self.pause();
             }
         }
@@ -137,6 +152,7 @@ impl Job {
 
     fn pause(&mut self) {
         self.paused |= self.nodes.iter().any(|node| node.state == Phase::Waiting);
+        self.release_if_done();
     }
 }
 
@@ -151,10 +167,9 @@ impl Controller {
 
     fn targets(&self, app: &App, target: &str) -> anyhow::Result<Vec<Target>> {
         let Some(target) = version(target) else { return Ok(Vec::new()) };
+        let nodes = app.db.nodes()?;
         let online = app.agents.read().unwrap_or_else(|error| error.into_inner());
-        let mut nodes: Vec<_> = app
-            .db
-            .nodes()?
+        let mut nodes: Vec<_> = nodes
             .into_iter()
             .filter_map(|node| {
                 let poll = self.seen.get(&node.id)?;
@@ -178,7 +193,7 @@ impl Controller {
 }
 
 fn controller(app: &App) -> MutexGuard<'_, Controller> {
-    let mut state = app.upgrades.lock().unwrap_or_else(|error| error.into_inner());
+    let mut state = crate::db::lock(&app.upgrades);
     state.tick();
     state
 }
@@ -455,6 +470,24 @@ mod tests {
             paused: false,
             offer_deadline: now + NODE_DEADLINE,
             packages: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn a_job_releases_packages_only_after_the_last_possible_download() {
+        let now = Instant::now();
+        for completed in [true, false] {
+            let mut job = batch(now);
+            job.packages.insert("x86_64", Bytes::from_static(b"package"));
+            assert!(job.claim(1, None, now));
+            job.pause();
+            assert!(!job.packages.is_empty());
+            if completed {
+                job.finish(1, true);
+            } else {
+                job.expire(now + NODE_DEADLINE);
+            }
+            assert!(job.packages.is_empty());
         }
     }
 

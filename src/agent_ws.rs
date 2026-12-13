@@ -564,13 +564,15 @@ pub async fn handler(
     };
     let ip = node_ip(&app, &headers, peer.ip()).to_string();
 
-    upgrade.read_buffer_size(crate::api::SOCKET_BUFFER).max_message_size(crate::api::MAX_FRAME).on_upgrade(
-        move |socket| async move {
+    upgrade
+        .read_buffer_size(crate::api::SOCKET_BUFFER)
+        .max_frame_size(crate::api::MAX_FRAME)
+        .max_message_size(crate::api::MAX_FRAME)
+        .on_upgrade(move |socket| async move {
             if let Err(e) = serve(app, node_id, &token, ip, socket).await {
                 debug!("node {node_id} disconnected: {e:#}");
             }
-        },
-    )
+        })
 }
 
 /// A glimpse rather than a session: an agent whose session runs over one
@@ -610,6 +612,13 @@ pub(crate) fn bearer(headers: &HeaderMap) -> Option<&str> {
     headers.get("authorization")?.to_str().ok()?.strip_prefix("Bearer ").filter(|t| !t.is_empty())
 }
 
+/// Reads and writes share a loop. A stalled write must not suspend the
+/// heartbeat or prevent a retired session from releasing its resources.
+async fn send(socket: &mut WebSocket, message: Message) -> Result<()> {
+    tokio::time::timeout(HEARTBEAT, socket.send(message)).await??;
+    Ok(())
+}
+
 async fn serve(app: Shared, node_id: i64, token: &str, ip: String, mut socket: WebSocket) -> Result<()> {
     // One slot: a resend already queued reads the list as it is when it runs.
     let (tx, mut rx) = mpsc::channel::<()>(1);
@@ -627,6 +636,7 @@ async fn serve(app: Shared, node_id: i64, token: &str, ip: String, mut socket: W
     // metrics frozen until the agent reconnected, and never if it does not.
     let outcome: Result<()> = async {
         let mut heartbeat = tokio::time::interval(HEARTBEAT);
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         heartbeat.tick().await; // The first tick completes immediately.
         let mut last_frame = Instant::now();
         // The address this node's country is still owed for. A lookup that failed,
@@ -638,7 +648,7 @@ async fn serve(app: Shared, node_id: i64, token: &str, ip: String, mut socket: W
         let mut tasks_failing = false;
         // Both sent before the first report arrives, which carries every field
         // whatever the agent has learnt by then.
-        socket.send(Message::Text(capabilities_message().into())).await?;
+        send(&mut socket, Message::Text(capabilities_message().into())).await?;
         send_tasks(&app, node_id, &mut socket, &mut tasks_failing).await?;
 
         loop {
@@ -674,7 +684,7 @@ async fn serve(app: Shared, node_id: i64, token: &str, ip: String, mut socket: W
                     if tasks_failing {
                         send_tasks(&app, node_id, &mut socket, &mut tasks_failing).await?;
                     }
-                    socket.send(Message::Ping(Vec::new().into())).await?;
+                    send(&mut socket, Message::Ping(Vec::new().into())).await?;
                 }
                 inbound = socket.recv() => {
                     last_frame = Instant::now();
@@ -1268,7 +1278,7 @@ async fn send_tasks(app: &App, node_id: i64, socket: &mut WebSocket, failing: &m
     // Off the worker, like every other read here: a restore or vacuum holds the
     // connection for seconds.
     if let Some(text) = tokio::task::block_in_place(|| tasks_frame(app, node_id, failing)) {
-        socket.send(Message::Text(text.into())).await?;
+        send(socket, Message::Text(text.into())).await?;
     }
     Ok(())
 }

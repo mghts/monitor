@@ -175,13 +175,19 @@ fn respond(
         return Redirect::to(&query.map_or(first.to_owned(), |q| format!("{first}?{q}"))).into_response();
     }
     if let Some(path) = path.strip_prefix("admin/") {
-        return embedded::<AdminAssets>(
+        let mut response = embedded::<AdminAssets>(
             path,
             "面板没有构建，在 web-admin/ 下运行 npm run build",
             known,
             (packed::ADMIN, accept),
             shell,
         );
+        // Protect the authenticated UI from clickjacking without restricting
+        // sites that intentionally embed the public status page.
+        let headers = response.headers_mut();
+        headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("frame-ancestors 'none'"));
+        headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+        return response;
     }
 
     let theme = app.db.get("theme").unwrap_or_default();
@@ -1172,6 +1178,18 @@ mod tests {
         assert!(!base.join("aurora").exists());
         assert!(remove(&base, "aurora").is_err(), "already deleted");
         assert!(remove(&base, "../etc").is_err(), "not a name a theme directory can carry");
+    }
+
+    #[test]
+    fn only_the_panel_refuses_to_be_framed() {
+        let app = App::for_test(crate::db::Db::open(":memory:").unwrap());
+        let get = |path| respond(&app, path, None, None, &HeaderMap::new(), &|html| html);
+        let panel = get("admin/nodes");
+        assert_eq!(panel.headers()[header::CONTENT_SECURITY_POLICY], "frame-ancestors 'none'");
+        assert_eq!(panel.headers()[header::X_FRAME_OPTIONS], "DENY");
+        let public = get("");
+        assert!(!public.headers().contains_key(header::CONTENT_SECURITY_POLICY));
+        assert!(!public.headers().contains_key(header::X_FRAME_OPTIONS));
     }
 
     /// The shell changes under a fixed URL -- a new build, or the public page

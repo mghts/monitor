@@ -36,19 +36,24 @@ assert.deepEqual(changes({ total_rx: "100", month_tx: "2" }, { total_rx: "100", 
 assert.deepEqual(changes({ expires_at: "2030-01-01" as string | null }, { expires_at: null }), { expires_at: null })
 assert.equal(provisioningSite("https://monitor.example.com:8443/"), "https://monitor.example.com:8443")
 const agentSite = "https://monitor.example.com:8443"
+for (const bad of ["https://bad;host.example", "https://hub.localhost.", "https://hub.example:0"]) {
+  assert.equal(provisioningSite(bad), "")
+}
+assert.equal(installCommand(agentSite, "invalid token", undefined, undefined), "")
+assert.equal(registerCommand(agentSite, "invalid key", undefined, undefined), "")
 assert.equal(agentPlatform("Windows 11 Pro"), "windows")
 assert.equal(agentPlatform("macOS Tahoe 26.5"), "macos")
 assert.equal(agentPlatform("Ubuntu 24.04"), "linux")
 assert.equal(installCommand(agentSite, "token", undefined, undefined),
-  `curl -fsSL ${agentSite}/install.sh | sh -s -- --server ${agentSite} --token token --manage-upgrades`)
+  `curl -q -fsSL --proto '=https' --proto-redir '=https' ${agentSite}/install.sh | sh -s -- --server ${agentSite} --token token --manage-upgrades`)
 assert.equal(installCommand(agentSite, "token", 15, "eth0"),
-  `curl -fsSL ${agentSite}/install.sh | sh -s -- --server ${agentSite} --token token --manage-upgrades --interval 15 --iface eth0`)
+  `curl -q -fsSL --proto '=https' --proto-redir '=https' ${agentSite}/install.sh | sh -s -- --server ${agentSite} --token token --manage-upgrades --interval 15 --iface eth0`)
 assert.equal(registerCommand(agentSite, "key", undefined, undefined),
-  `curl -fsSL ${agentSite}/install.sh | sh -s -- --server ${agentSite} --register key --manage-upgrades`)
+  `curl -q -fsSL --proto '=https' --proto-redir '=https' ${agentSite}/install.sh | sh -s -- --server ${agentSite} --register key --manage-upgrades`)
 assert.equal(registerCommand(agentSite, "key", 15, ""),
-  `curl -fsSL ${agentSite}/install.sh | sh -s -- --server ${agentSite} --register key --manage-upgrades --interval 15 --iface ''`)
+  `curl -q -fsSL --proto '=https' --proto-redir '=https' ${agentSite}/install.sh | sh -s -- --server ${agentSite} --register key --manage-upgrades --interval 15 --iface ''`)
 assert.equal(installCommand(agentSite, "token", 15, undefined, "macos"),
-  `curl -fsSL --proto '=https' --proto-redir '=https' ${agentSite}/install-macos.sh | /bin/sh -s -- --server ${agentSite} --token 'token' --interval 15`)
+  `curl -q -fsSL --proto '=https' --proto-redir '=https' ${agentSite}/install-macos.sh | /bin/sh -s -- --server ${agentSite} --token 'token' --interval 15`)
 assert.equal(installCommand(agentSite, "token", undefined, undefined, "windows"),
   `& ([ScriptBlock]::Create((Invoke-WebRequest -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 30 -ErrorAction Stop -Uri '${agentSite}/install.ps1').Content)) -Server '${agentSite}' -Token 'token'`)
 assert.match(installCommand(agentSite, "token", 15, undefined, "windows"), / -Interval 15$/)
@@ -229,14 +234,19 @@ for (const start of [twins, [...twins].reverse()]) {
 // that was replaced as one that was not.
 {
   const signals: (AbortSignal | null | undefined)[] = []
-  globalThis.fetch = async (_: RequestInfo | URL, init?: RequestInit) => {
+  const ids: (string | null)[] = []
+  globalThis.fetch = async (url: RequestInfo | URL, init?: RequestInit) => {
+    ids.push(new URL(String(url), agentSite).searchParams.get("upload"))
     signals.push(init?.signal)
     return new Response("{}", { headers: { "content-type": "application/json" } })
   }
   const abort = new AbortController()
   await upload("/db/restore", new File([new Uint8Array(2 * CHUNK + 1)], "b.db"), undefined, abort.signal)
   assert.deepEqual(signals, [abort.signal, abort.signal, undefined])
+  assert.ok(ids[0])
+  assert.deepEqual(ids, [ids[0], ids[0], ids[0]])
   signals.length = 0
   await upload("/db/restore", new File([new Uint8Array(CHUNK)], "b.db"), undefined, abort.signal)
   assert.deepEqual(signals, [undefined])
+  assert.notEqual(ids[3], ids[0])
 }

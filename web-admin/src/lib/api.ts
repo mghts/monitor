@@ -312,8 +312,11 @@ export type Source = "manual" | "interface" | "exit" | "connection"
 export function provisioningSite(site: string): string {
   try {
     const u = new URL(site)
-    return u.protocol === "https:" && !u.hostname.startsWith("[") && !/^\d+\.\d+\.\d+\.\d+$/.test(u.hostname)
-      && u.hostname !== "localhost" && !u.hostname.endsWith(".localhost") && !u.username && !u.password
+    // The normalized host also appears as a shell argument. URL accepts
+    // punctuation beyond what the installers and DNS names need.
+    const host = u.hostname.replace(/\.$/, "")
+    return u.protocol === "https:" && /^[a-z0-9._-]+$/.test(host) && !/^\d+\.\d+\.\d+\.\d+$/.test(host)
+      && host !== "localhost" && !host.endsWith(".localhost") && !u.username && !u.password && u.port !== "0"
       && u.pathname === "/" && !u.search && !u.hash ? u.origin : ""
   } catch {
     return ""
@@ -479,9 +482,8 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
 export const CHUNK = 4 * 1024 * 1024
 
 /**
- * Uploads a file one chunk at a time. There is no upload id: the hub tracks an
- * upload by the length of what it has already written, so a chunk states only
- * where it begins. The last one carries the result.
+ * A fresh id distinguishes files of the same length uploaded in different
+ * tabs. An older hub ignores the extra query parameter.
  */
 export async function upload<T>(
   path: string,
@@ -490,13 +492,14 @@ export async function upload<T>(
   signal?: AbortSignal,
 ): Promise<T> {
   if (file.size === 0) throw new ApiError(400, "文件是空的")
+  const uploadId = crypto.getRandomValues(new Uint32Array(4)).join("-")
   let last: Response | null = null
   for (let offset = 0; offset < file.size; offset += CHUNK) {
     // A chunk boundary is a genuine stopping point: the hub applies nothing until
     // the last piece lands, and `offset = 0` truncates whatever an abandoned
     // attempt left behind, so aborting here leaves the state unchanged.
     if (signal?.aborted) throw new DOMException("aborted", "AbortError")
-    const res = await send(`/api${path}?offset=${offset}&total=${file.size}`, {
+    const res = await send(`/api${path}?offset=${offset}&total=${file.size}&upload=${uploadId}`, {
       method: "POST",
       headers: { "content-type": "application/octet-stream" },
       body: file.slice(offset, offset + CHUNK),
@@ -536,26 +539,36 @@ export function useNodes() {
     let retry: ReturnType<typeof setTimeout> | null = null
     let silent: ReturnType<typeof setTimeout> | null = null
 
-    // Bumped by `pause`, which a refresh replacing this effect also runs. A
-    // request started before then may fail or land after a newer one, and
-    // neither result describes the page now; it is dropped rather than shown.
-    let epoch = 0
+    // Only one fallback request at a time. The first live frame supersedes
+    // it, including a response whose body is still being decoded.
+    let pending: AbortController | null = null
+    const stopFetch = () => {
+      pending?.abort()
+      pending = null
+    }
     const fetchOnce = () => {
-      const started = epoch
-      return api<{ nodes: Node[]; admin: boolean }>("/nodes")
+      if (pending) return
+      const request = new AbortController()
+      pending = request
+      const deadline = setTimeout(() => request.abort(), 15_000)
+      return api<{ nodes: Node[]; admin: boolean }>("/nodes", { signal: request.signal })
         .then((d) => {
-          if (started !== epoch) return
+          if (pending !== request) return
           setNodes(d.nodes)
           setAdmin(d.admin)
           setError(null)
         })
         .catch((e: Error) => {
-          if (started !== epoch) return
-          setError(e.message)
+          if (pending !== request) return
+          setError(request.signal.aborted ? "获取节点列表超时，请检查网络。" : e.message)
           // With the public page switched off, a revoked session receives a 401
           // here and on the stream, so the frame that would report admin=false
           // never arrives and the panel would retain the list it already had.
           if (e instanceof ApiError && e.status === 401) setAdmin(false)
+        })
+        .finally(() => {
+          clearTimeout(deadline)
+          if (pending === request) pending = null
         })
     }
 
@@ -592,6 +605,7 @@ export function useNodes() {
       // Only a frame that parses re-arms the watchdog, so a stream whose frames
       // cannot be read counts as silent and is replaced.
       opened.onmessage = (event) => {
+        if (socket !== opened) return
         let nodes, admin
         try {
           ;({ nodes, admin } = JSON.parse(event.data))
@@ -600,6 +614,7 @@ export function useNodes() {
           return
         }
         watch()
+        stopFetch()
         setNodes(nodes)
         setAdmin(admin)
         setError(null)
@@ -624,7 +639,7 @@ export function useNodes() {
     // So a hidden page lets go of the stream and starts nothing, and a visible
     // one fetches at once and opens a fresh stream.
     const pause = () => {
-      epoch++
+      stopFetch()
       if (socket) {
         socket.onclose = null
         socket.close()
@@ -642,7 +657,7 @@ export function useNodes() {
     }
     const visibility = () => (document.hidden ? pause() : resume())
     document.addEventListener("visibilitychange", visibility)
-    resume()
+    visibility()
 
     return () => {
       document.removeEventListener("visibilitychange", visibility)

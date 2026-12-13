@@ -77,10 +77,16 @@ fn verify_password(password: &str, stored: &str) -> bool {
 /// Per-address failure counter. The hub keeps two: one for the sign-in page,
 /// one for agent registration (`App::registrations`).
 pub struct Throttle {
-    seen: Mutex<HashMap<IpAddr, (u32, Instant)>>,
+    seen: Mutex<Failures>,
     /// How long a failure is remembered. A field rather than the constant so
     /// tests can observe a lockout expire without sleeping for 15 minutes.
     window: Duration,
+}
+
+#[derive(Default)]
+struct Failures {
+    addresses: HashMap<IpAddr, (u32, Instant)>,
+    swept: Option<Instant>,
 }
 
 impl Default for Throttle {
@@ -102,10 +108,10 @@ impl Throttle {
     pub(crate) fn locked(&self, ip: IpAddr) -> bool {
         let ip = Self::key(ip);
         let mut map = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-        match map.get(&ip) {
+        match map.addresses.get(&ip) {
             Some((n, since)) if since.elapsed() < self.window => *n >= MAX_ATTEMPTS,
             Some(_) => {
-                map.remove(&ip);
+                map.addresses.remove(&ip);
                 false
             }
             None => false,
@@ -115,14 +121,23 @@ impl Throttle {
     pub(crate) fn record_failure(&self, ip: IpAddr) {
         let ip = Self::key(ip);
         let mut map = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-        // Addresses past their window are dropped here rather than allowed to
-        // accumulate, which also restarts the count for a returning address.
-        map.retain(|_, (_, since)| since.elapsed() < self.window);
-        map.entry(ip).or_insert((0, Instant::now())).0 += 1;
+        // Sweep at most once per minute. Scanning the entire map on every
+        // failed registration made a burst from many addresses quadratic.
+        let now = Instant::now();
+        let interval = self.window.min(Duration::from_secs(60));
+        if map.swept.is_none_or(|last| now.duration_since(last) >= interval) {
+            map.addresses.retain(|_, (_, since)| now.duration_since(*since) < self.window);
+            map.swept = Some(now);
+        }
+        let entry = map.addresses.entry(ip).or_insert((0, now));
+        if now.duration_since(entry.1) >= self.window {
+            *entry = (0, now);
+        }
+        entry.0 = entry.0.saturating_add(1);
     }
 
     pub(crate) fn clear(&self, ip: IpAddr) {
-        self.seen.lock().unwrap_or_else(|e| e.into_inner()).remove(&Self::key(ip));
+        self.seen.lock().unwrap_or_else(|e| e.into_inner()).addresses.remove(&Self::key(ip));
     }
 }
 
@@ -162,12 +177,30 @@ pub fn issued_at(expires_at: i64) -> i64 {
     expires_at - SESSION_DAYS * 86_400
 }
 
-/// The request's headers decide the Secure flag when the hub has no `--site`;
-/// see `App::secure_cookies`.
+/// Prepare the cookie and row together. Send the cookie only after the row
+/// commits, including when it replaces all sessions in a settings transaction.
+pub(crate) struct NewSession {
+    pub hash: String,
+    pub expires: i64,
+    pub cookie: String,
+}
+
+impl NewSession {
+    pub fn new(app: &App, headers: &HeaderMap) -> Self {
+        let token = random_token();
+        let lifetime = SESSION_DAYS * 86_400;
+        Self {
+            hash: sha256(&token),
+            expires: Utc::now().timestamp() + lifetime,
+            cookie: set_cookie(COOKIE, &token, lifetime, app.secure_cookies(headers)),
+        }
+    }
+}
+
 pub fn issue_session(app: &App, headers: &HeaderMap) -> Result<String> {
-    let token = random_token();
-    app.db.create_session(&sha256(&token), Utc::now().timestamp() + SESSION_DAYS * 86_400)?;
-    Ok(set_cookie(COOKIE, &token, SESSION_DAYS * 86_400, app.secure_cookies(headers)))
+    let session = NewSession::new(app, headers);
+    app.db.create_session(&session.hash, session.expires)?;
+    Ok(session.cookie)
 }
 
 #[derive(Deserialize)]
@@ -185,30 +218,49 @@ pub async fn login(
     if app.throttle.locked(ip) {
         return answer(StatusCode::TOO_MANY_REQUESTS, "尝试次数过多，稍后再试");
     }
-    // Held across the check below, which is its purpose.
-    let Ok(_permit) = PASSWORD_GATE.try_acquire() else {
+    let Ok(permit) = PASSWORD_GATE.try_acquire() else {
         return answer(StatusCode::TOO_MANY_REQUESTS, "尝试次数过多，稍后再试");
     };
-    let Some(stored) = app.db.get("admin_password_hash") else {
-        return answer(StatusCode::FORBIDDEN, "没有设置应急密码，无法用密码登录");
+    let stored = match app.db.lookup("admin_password_hash") {
+        Ok(Some(stored)) => stored,
+        Ok(None) => return answer(StatusCode::FORBIDDEN, "没有设置应急密码，无法用密码登录"),
+        Err(e) => return fail(e),
     };
-    if !verify_password(&body.password, &stored) {
-        app.throttle.record_failure(ip);
-        return answer(StatusCode::UNAUTHORIZED, "密码错误");
-    }
-    app.throttle.clear(ip);
-    match issue_session(&app, &headers) {
-        Ok(cookie) => {
-            crate::notify::signed_in(&app, "应急密码", ip);
-            with_cookies(Json(serde_json::json!({"ok": true})), [cookie])
+    // Argon2 must not stall the network worker. A disconnected request
+    // still counts against the gate and its address until the check finishes.
+    let checking = app.clone();
+    let verified = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        if verify_password(&body.password, &stored) {
+            Some(stored)
+        } else {
+            checking.throttle.record_failure(ip);
+            None
         }
+    })
+    .await;
+    let stored = match verified {
+        Ok(Some(stored)) => stored,
+        Ok(None) => return answer(StatusCode::UNAUTHORIZED, "密码错误"),
+        Err(e) => return fail(e),
+    };
+    let session = NewSession::new(&app, &headers);
+    match app.db.create_password_session(&stored, &session.hash, session.expires) {
+        Ok(true) => {
+            app.throttle.clear(ip);
+            crate::notify::signed_in(&app, "应急密码", ip);
+            with_cookies(Json(serde_json::json!({"ok": true})), [session.cookie])
+        }
+        Ok(false) => answer(StatusCode::UNAUTHORIZED, "密码已变更，请重新登录"),
         Err(e) => fail(e),
     }
 }
 
 pub async fn logout(State(app): State<crate::Shared>, headers: HeaderMap) -> Response {
     if let Some(token) = cookie_value(&headers, COOKIE) {
-        let _ = app.db.drop_session(&sha256(&token));
+        if let Err(e) = app.db.drop_session(&sha256(&token)) {
+            return fail(e);
+        }
     }
     with_cookies(
         Json(serde_json::json!({"ok": true})),
@@ -223,6 +275,7 @@ pub async fn github_start(State(app): State<crate::Shared>, headers: HeaderMap) 
         return answer(StatusCode::PRECONDITION_FAILED, "没有配置 GitHub 登录");
     };
     let state = random_token();
+    let client_id = urlencode(&client_id);
     let url = format!(
         "https://github.com/login/oauth/authorize?client_id={client_id}&scope=read:user&state={state}"
     );
@@ -653,7 +706,7 @@ mod tests {
         let ip: IpAddr = "203.0.113.7".parse().unwrap();
         let other: IpAddr = "203.0.113.8".parse().unwrap();
         let stale: IpAddr = "203.0.113.9".parse().unwrap();
-        let held = || t.seen.lock().unwrap().len();
+        let held = || t.seen.lock().unwrap().addresses.len();
 
         t.record_failure(stale);
         for _ in 0..MAX_ATTEMPTS {
@@ -741,6 +794,16 @@ mod tests {
         signed_in.insert(header::COOKIE, format!("{COOKIE}={token}").parse().unwrap());
         logout(State(app.clone()), signed_in).await;
         assert!(!app.db.session_valid(&sha256(token)), "signing out ends the session server-side");
+    }
+
+    #[test]
+    fn resetting_a_password_invalidates_an_in_flight_check() {
+        let app = shared();
+        app.db.replace_password("old-hash").unwrap();
+        let checked = app.db.get("admin_password_hash").unwrap();
+        app.db.replace_password("new-hash").unwrap();
+        assert!(!app.db.create_password_session(&checked, "late", i64::MAX).unwrap());
+        assert!(!app.db.session_valid("late"));
     }
 
     /// The state check precedes any request to GitHub, so a callback the

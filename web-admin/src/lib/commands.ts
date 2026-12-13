@@ -13,24 +13,25 @@ export function agentPlatform(os: string | undefined): AgentPlatform {
 // --server.
 function scriptCommand(site: string, args: (site: string) => string[]) {
   site = provisioningSite(site)
-  return site && `curl -fsSL ${site}/install.sh | sh -s -- ${args(site).join(" ")}`
+  return site && `curl -q -fsSL --proto '=https' --proto-redir '=https' ${site}/install.sh | sh -s -- ${args(site).join(" ")}`
 }
 
 // Built here rather than fetched: the install dialog reads the token on its own,
 // so viewing an install command is a read rather than an action. Reissuing one to
 // display it would take the running agent offline.
 export function installCommand(site: string, token: string, seconds: number | undefined, iface: string | undefined, platform: AgentPlatform = "linux") {
+  if (!/^[a-zA-Z0-9_-]+$/.test(token)) return ""
   if (platform !== "linux") {
     const server = provisioningSite(site)
     if (!server) return ""
     if (platform === "windows") {
-      return `& ([ScriptBlock]::Create((Invoke-WebRequest -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 30 -ErrorAction Stop -Uri '${server}/install.ps1').Content)) -Server '${server}' -Token '${token.replaceAll("'", "''")}'` +
+      return `& ([ScriptBlock]::Create((Invoke-WebRequest -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 30 -ErrorAction Stop -Uri '${server}/install.ps1').Content)) -Server '${server}' -Token '${token}'` +
         (seconds === undefined ? "" : ` -Interval ${seconds}`)
     }
     return [
-      `curl -fsSL --proto '=https' --proto-redir '=https' ${server}/install-macos.sh | /bin/sh -s --`,
+      `curl -q -fsSL --proto '=https' --proto-redir '=https' ${server}/install-macos.sh | /bin/sh -s --`,
       `--server ${server}`,
-      `--token '${token.replaceAll("'", "'\\''")}'`,
+      `--token '${token}'`,
       ...intervalArg(seconds),
     ].join(" ")
   }
@@ -54,6 +55,7 @@ function ifaceArg(iface: string | undefined) {
 // own, so unlike an install command this text is no one's credential and can be
 // sent to every machine as it is.
 export function registerCommand(site: string, key: string, seconds: number | undefined, iface: string | undefined) {
+  if (!/^[a-zA-Z0-9_-]+$/.test(key)) return ""
   return scriptCommand(site, (s) => [`--server ${s}`, `--register ${key}`, "--manage-upgrades", ...intervalArg(seconds), ...ifaceArg(iface)])
 }
 
