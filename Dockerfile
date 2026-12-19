@@ -7,7 +7,7 @@
 # Pinned to the build platform because zoneinfo is arch-independent data, which
 # is what keeps a two-platform build from needing QEMU.
 FROM --platform=$BUILDPLATFORM alpine:3 AS base
-RUN apk add --no-cache tzdata && mkdir /data
+RUN apk add --no-cache tzdata && mkdir -m 0700 /data
 
 FROM scratch
 ARG TARGETARCH
@@ -24,7 +24,8 @@ COPY --from=base --chown=65534:65534 /data /data
 # --chmod, because the executable bit does not survive the round trip through
 # actions/upload-artifact: without it the image carries a 0644 binary and every
 # container exits at exec with "permission denied".
-COPY --chmod=0755 --chown=65534:65534 monitor-hub-$TARGETARCH /monitor-hub
+# Only /data belongs to the service account.
+COPY --chmod=0555 --chown=0:0 monitor-hub-$TARGETARCH /monitor-hub
 USER 65534:65534
 
 EXPOSE 28080

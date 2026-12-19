@@ -1,13 +1,13 @@
-import { useCallback, useEffect, useState, useSyncExternalStore } from "react"
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react"
 import { ExternalLink, LogOut, Moon, Sun } from "lucide-react"
-import { Toaster } from "sonner"
+import { toast, Toaster } from "sonner"
 
 import { Admin } from "@/components/Admin"
 import { Login } from "@/components/Login"
 import { Button } from "@/components/ui/button"
 import { Skeleton } from "@/components/ui/skeleton"
 import { TooltipProvider } from "@/components/ui/tooltip"
-import { api, provisionRefusal, useNodes } from "@/lib/api"
+import { api, logout, provisionRefusal, useNodes } from "@/lib/api"
 
 type Me = { authed: boolean; github: boolean; site_name: string; public_page: boolean; site: string }
 
@@ -99,35 +99,35 @@ function useTheme() {
 }
 
 export default function App() {
-  const [path, go] = usePath()
-  const [dark, toggleTheme] = useTheme()
+  const route = usePath()
+  const theme = useTheme()
   const [me, setMe] = useState<Me | null>(null)
   const [meError, setMeError] = useState("")
-  const { nodes, admin, error, refresh } = useNodes()
+  const identity = useRef(0)
 
   const loadMe = useCallback(() => {
-    return api<Me>("/me")
-      .then((next) => { setMe(next); setMeError("") })
-      .catch((e: Error) => setMeError(e.message))
+    const request = ++identity.current
+    return api<Me>("/me", { signal: AbortSignal.timeout(15_000) })
+      .then((next) => {
+        if (request !== identity.current) return
+        setMe(next)
+        setMeError("")
+      })
+      .catch((e: Error) => {
+        if (request === identity.current) setMeError(e.message)
+      })
   }, [])
   useEffect(() => {
     loadMe()
   }, [loadMe])
 
-  // Every frame declares its audience. The hub closes the stream when the session
-  // behind it is revoked -- signed out from another device, a password change, a
-  // restore -- and the reconnect returns as anonymous: the public list, with
-  // private nodes absent and every admin field empty, rendered inside a panel that
-  // still appears signed in. `authed` is read only at mount and after signing in,
-  // so nothing else detects this. /api/me already handles signing out.
-  useEffect(() => {
-    if (me?.authed && admin === false) loadMe()
-  }, [admin, me?.authed, loadMe])
+  // A 401 or an anonymous frame ends this view immediately, even if /me is
+  // unreachable or an older /me response is still on its way.
+  const revoked = useCallback(() => {
+    identity.current++
+    setMe((current) => current && { ...current, authed: false })
+  }, [])
 
-  // Only while there is nothing else to show. Login's onDone reloads /me, so a
-  // transient failure in the second after signing in would otherwise replace the
-  // entire signed-in panel with a full-page error while the node list streamed
-  // normally.
   if (!me) return (
     <div className="grid min-h-svh place-items-center p-6 text-sm text-muted-foreground">
       {meError ? <div className="space-y-3 text-center"><p role="alert">加载失败：{meError}</p><Button onClick={loadMe}>重试</Button></div> : "加载中…"}
@@ -135,17 +135,41 @@ export default function App() {
   )
 
   if (!me.authed) {
+    const [, go] = route
+    const [dark] = theme
     return (
       <>
-        <Login github={me.github} onDone={() => { loadMe(); refresh(); go("/admin/nodes") }} />
+        <Login github={me.github} onDone={() => { setMe(null); setMeError(""); loadMe(); go("/admin/nodes") }} />
         <Toaster position="top-center" theme={dark ? "dark" : "light"} />
       </>
     )
   }
 
+  return <Panel me={me} route={route} theme={theme} loadMe={loadMe} revoked={revoked} />
+}
+
+// Mount the stream only while signed in. Unmounting also discards the previous
+// session's node list and any open credential dialogs.
+function Panel({ me, route: [path, go], theme: [dark, toggleTheme], loadMe, revoked }: {
+  me: Me
+  route: ReturnType<typeof usePath>
+  theme: ReturnType<typeof useTheme>
+  loadMe: () => void
+  revoked: () => void
+}) {
+  const [signingOut, setSigningOut] = useState(false)
+  const { nodes, error, refresh } = useNodes(revoked)
+
   async function signOut() {
-    await api("/auth/logout", { method: "POST" }).catch(() => {})
-    location.href = "/"
+    if (signingOut) return
+    setSigningOut(true)
+    try {
+      await logout()
+      location.replace("/")
+    } catch (e) {
+      setSigningOut(false)
+      toast.error("无法确认已退出登录，请重试", { description: (e as Error).message, id: "logout", duration: Infinity })
+    }
   }
 
   return (
@@ -171,7 +195,7 @@ export default function App() {
             <Button variant="ghost" size="icon" onClick={toggleTheme} title="切换主题">
               {dark ? <Sun /> : <Moon />}
             </Button>
-            <Button variant="ghost" size="icon" onClick={signOut} title="退出登录">
+            <Button variant="ghost" size="icon" disabled={signingOut} onClick={signOut} title="退出登录">
               <LogOut />
             </Button>
           </div>

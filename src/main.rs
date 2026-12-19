@@ -35,7 +35,7 @@ mod recurring;
 mod upgrade;
 mod zone;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
@@ -153,7 +153,7 @@ impl App {
     pub fn public_page(&self) -> bool {
         // A fresh installation is public. A failed lookup must not turn a
         // private status page back on or expose its cached snapshot.
-        self.db.lookup("public_page").is_ok_and(|value| value.as_deref() != Some("off"))
+        self.db.lookup("public_page").is_ok_and(|value| matches!(value.as_deref(), None | Some("on")))
     }
 
     /// Whether a session cookie may be marked Secure. With `--site` this follows
@@ -364,7 +364,7 @@ async fn fetch_asset(app: &App, url: &str, what: &str, max: usize) -> Result<Vec
     // The default client timeout is sized for API calls; the caller bounds the
     // download as a whole.
     let mut res = app.http.get(url).timeout(RELAY_HEAD).send().await.map_err(|e| {
-        warn!("fetching {url} failed: {e:#}");
+        warn!("fetching {what} from {who} failed: {:#}", e.without_url());
         "the hub could not reach GitHub or its GitHub proxy; its log has the details".to_owned()
     })?;
     if !res.status().is_success() {
@@ -382,7 +382,7 @@ async fn fetch_asset(app: &App, url: &str, what: &str, max: usize) -> Result<Vec
             Ok(Some(_)) => return Err(too_large()),
             Ok(None) => return Ok(body),
             Err(e) => {
-                warn!("reading {url} failed: {e:#}");
+                warn!("reading {what} from {who} failed: {:#}", e.without_url());
                 return Err("the agent download was cut off; try again".to_owned());
             }
         }
@@ -445,7 +445,7 @@ async fn agent_binary(State(app): State<Shared>, Path(arch): Path<String>) -> Re
             return match verified {
                 Some(hash) => Ok((binary, Some(hash))),
                 None => {
-                    warn!("{url} failed desktop agent verification; not relayed");
+                    warn!("desktop agent for {arch} failed verification; not relayed");
                     Err("the desktop agent failed its signature or checksum check".to_owned())
                 }
             };
@@ -455,7 +455,7 @@ async fn agent_binary(State(app): State<Shared>, Path(arch): Path<String>) -> Re
             fetch_asset(&app, &sig, "agent signature", 64),
         )?;
         if !relayable(&AGENT_SIGNING_KEY, &binary, &signature, &arch) {
-            warn!("{url} does not match its signature or architecture; not relayed");
+            warn!("agent for {arch} does not match its signature or architecture; not relayed");
             return Err(
                 "the agent binary failed its signature check, so the hub refused to relay it".to_owned()
             );
@@ -464,7 +464,7 @@ async fn agent_binary(State(app): State<Shared>, Path(arch): Path<String>) -> Re
     };
     let budget = RELAY_HEAD.saturating_sub(asked.elapsed());
     let Ok(fetched) = tokio::time::timeout(budget, fetched).await else {
-        warn!("fetching {url} took longer than {} s; not relayed", RELAY_HEAD.as_secs());
+        warn!("fetching agent for {arch} took longer than {} s; not relayed", RELAY_HEAD.as_secs());
         return api::answer(
             StatusCode::BAD_GATEWAY,
             "GitHub or the GitHub proxy was too slow to deliver the agent before the response deadline",
@@ -1132,8 +1132,14 @@ fn renew_online_nodes(app: &App) -> Result<()> {
     // previous day until 08:00 while the pages already show it expired.
     let hub = app.db.hub_zone();
     let now = Utc::now();
-    let online: Vec<i64> = app.agents.read().unwrap_or_else(|e| e.into_inner()).keys().copied().collect();
     let nodes = app.db.nodes()?;
+    let online: HashSet<i64> = app
+        .agents
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter_map(|(&id, agent)| agent.metrics.is_some().then_some(id))
+        .collect();
     let mut rolled = Vec::new();
     for node in &nodes {
         if !online.contains(&node.id) {
@@ -1144,7 +1150,9 @@ fn renew_online_nodes(app: &App) -> Result<()> {
         };
         let today = zone::Zone::billing(&node.billing_timezone, &hub).date(now);
         let Some(next) = renewed(expires, &node.billing_cycle, today) else { continue };
-        app.db.set_expiry(node.id, &next.to_string())?;
+        if !app.db.renew_expiry(node, &next.to_string())? {
+            continue;
+        }
         info!("node {} is still up past {expires}, expiry rolled to {next}", node.name);
         rolled.push((node.name.as_str(), format!("{expires} → {next}")));
     }
@@ -1609,10 +1617,17 @@ mod tests {
         }
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
         app.agents.write().unwrap().insert(ids[0], Agent::new(1, tx));
+        let stale = app.db.node(ids[0]).unwrap().unwrap();
+        renew_online_nodes(&app).unwrap();
+        assert_eq!(app.db.node(ids[0]).unwrap().unwrap().expires_at.as_deref(), Some(yesterday.as_str()));
+        app.agents.write().unwrap().get_mut(&ids[0]).unwrap().metrics = Some(Default::default());
         renew_online_nodes(&app).unwrap();
         let expiry = |id| app.db.node(id).unwrap().unwrap().expires_at.unwrap();
         assert!(expiry(ids[0]) > yesterday, "the online node rolls forward");
         assert_eq!(expiry(ids[1]), yesterday, "the offline one is left to lapse");
+        app.db.set_expiry(ids[0], "2035-01-15").unwrap();
+        assert!(!app.db.renew_expiry(&stale, "2030-01-01").unwrap());
+        assert_eq!(expiry(ids[0]), "2035-01-15");
     }
 
     /// Midnight in a quarter-hour zone falls on a pass as well.
@@ -1751,6 +1766,8 @@ mod tests {
         assert!(!app.public_page());
         app.db.set("public_page", "on").unwrap();
         assert!(app.public_page());
+        app.db.set("public_page", "invalid").unwrap();
+        assert!(!app.public_page());
     }
 
     /// A stream that ends immediately, standing in for a release.

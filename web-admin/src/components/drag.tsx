@@ -38,17 +38,18 @@ export function useDragOrder<T extends { id: number }>(items: T[], path: string,
   const pointer = useRef({ id: 0, x: 0, y: 0, y0: 0 })
   // One save in flight at a time, so two quick reorders reach the hub in order.
   const saving = useRef<Promise<unknown>>(Promise.resolve())
-  const byId = new Map(items.map((item) => [item.id, item]))
-  const orderedIds = new Set(manualOrder)
   const order = keepOrder(manualOrder, items)
   const ids = () => order.map((item) => item.id)
 
   // Once the hub lists this order, its list is followed again, so a reorder made
   // in another tab appears here instead of being overwritten by the next drag.
   // Rows added or deleted meanwhile do not count: the hub's list places them.
-  if (dragging === null && manualOrder.length
-    && manualOrder.filter((id) => byId.has(id)).join() === items.filter((item) => orderedIds.has(item.id)).map((item) => item.id).join()) {
-    setManualOrder([])
+  if (dragging === null && manualOrder.length) {
+    const present = new Set(items.map((item) => item.id))
+    const orderedIds = new Set(manualOrder)
+    if (manualOrder.filter((id) => present.has(id)).join() === items.filter((item) => orderedIds.has(item.id)).map((item) => item.id).join()) {
+      setManualOrder([])
+    }
   }
 
   function move(id: number, to: number) {
@@ -118,8 +119,9 @@ export function useDragOrder<T extends { id: number }>(items: T[], path: string,
     const at = () => {
       if (!inside()) return
       const list = [...rows.rows]
+      if (!list.length || !list[0].offsetParent) return
       // Offsets count from the rows' container, which does not slide.
-      const y = p.y - list[0].offsetParent!.getBoundingClientRect().top
+      const y = p.y - list[0].offsetParent.getBoundingClientRect().top
       const from = list.findIndex((row) => row.dataset.id === String(dragging))
       const to = list.findIndex((row) => y >= row.offsetTop && y < row.offsetTop + row.offsetHeight)
       if (from < 0 || to < 0 || from === to) return

@@ -45,24 +45,46 @@ function ManagedUpgrades({ target, hasPending }: { target: string; hasPending: b
   const [status, setStatus] = useState<UpgradeStatus | null>(null)
   const [statusUnavailable, setStatusUnavailable] = useState(false)
   const [busy, setBusy] = useState(false)
-  const load = useCallback(async (signal?: AbortSignal) => {
-    const next = await api<UpgradeStatus>(`/agent-upgrades?version=${encodeURIComponent(target)}`, { signal })
-    setStatus(next)
-    setStatusUnavailable(false)
-  }, [target])
-
   useEffect(() => {
-    const abort = new AbortController()
-    const refresh = () => void load(abort.signal).catch(() => {
-      if (!abort.signal.aborted) setStatusUnavailable(true)
-    })
-    refresh()
-    const ticker = window.setInterval(refresh, 5000)
-    return () => {
-      abort.abort()
-      window.clearInterval(ticker)
+    // Never let a slow poll overwrite a newer result or the state after a change.
+    if (busy) return
+    let pending: AbortController | null = null
+    let timer: number | undefined
+    const refresh = async () => {
+      const request = new AbortController()
+      pending = request
+      const deadline = window.setTimeout(() => request.abort(), 15_000)
+      try {
+        const next = await api<UpgradeStatus>(`/agent-upgrades?version=${encodeURIComponent(target)}`, { signal: request.signal })
+        if (pending !== request) return
+        setStatus(next)
+        setStatusUnavailable(false)
+      } catch {
+        if (pending === request) setStatusUnavailable(true)
+      } finally {
+        window.clearTimeout(deadline)
+        if (pending === request) {
+          pending = null
+          timer = window.setTimeout(refresh, 5000)
+        }
+      }
     }
-  }, [load])
+    const stop = () => {
+      pending?.abort()
+      pending = null
+      window.clearTimeout(timer)
+    }
+    const visibility = () => {
+      stop()
+      if (!document.hidden) void refresh()
+    }
+    visibility()
+    document.addEventListener("visibilitychange", visibility)
+    return () => {
+      document.removeEventListener("visibilitychange", visibility)
+      stop()
+    }
+  }, [target, busy])
 
   async function change(pause: boolean) {
     setBusy(true)
@@ -70,7 +92,8 @@ function ManagedUpgrades({ target, hasPending }: { target: string; hasPending: b
       await api("/agent-upgrades", pause
         ? { method: "DELETE" }
         : { method: "POST", body: JSON.stringify({ version: target }) })
-      await load()
+      // Controls remain disabled until the new poll confirms the change.
+      setStatus(null)
     } catch (error) {
       toast.error((error as Error).message)
     } finally {
@@ -84,10 +107,10 @@ function ManagedUpgrades({ target, hasPending }: { target: string; hasPending: b
   if (!showControls && !job) return null
 
   let summary = "正在检查可后台升级的节点…"
-  if (job?.running) {
-    summary = job.paused ? "等待执行中的节点完成。" : "节点会在收到任务后并行升级。"
-  } else if (statusUnavailable) {
+  if (statusUnavailable) {
     summary = "暂时无法查询后台升级状态。"
+  } else if (job?.running) {
+    summary = job.paused ? "等待执行中的节点完成。" : "节点会在收到任务后并行升级。"
   } else if (status) {
     summary = eligible > 0 ? `${eligible} 台在线节点可后台升级` : "暂无可后台升级的在线节点。"
   }
@@ -139,7 +162,11 @@ function VersionPair({ current, latest }: { current: string; latest: string }) {
 /** Outdated nodes grouped by the version they run, oldest first. */
 function byVersion(nodes: Node[]): [string, Node[]][] {
   const groups = new Map<string, Node[]>()
-  for (const n of nodes) groups.set(n.agent_version, [...(groups.get(n.agent_version) ?? []), n])
+  for (const n of nodes) {
+    const group = groups.get(n.agent_version)
+    if (group) group.push(n)
+    else groups.set(n.agent_version, [n])
+  }
   return [...groups].sort(([a], [b]) => a.localeCompare(b, undefined, { numeric: true }))
 }
 

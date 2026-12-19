@@ -265,6 +265,7 @@ install_hub() {
 	id -u "$USER_NAME" >/dev/null 2>&1 ||
 		useradd --system --no-create-home --shell /usr/sbin/nologin "$USER_NAME" ||
 		die "无法创建系统用户 $USER_NAME"
+	check_hub_user
 	install -d -m 0755 "$ROOT"
 	# A run killed outright leaves its staging behind: a directory holding a
 	# whole binary, and a unit beside the final one. Those untouched for a day
@@ -341,8 +342,17 @@ RestartSec=5
 User=$USER_NAME
 WorkingDirectory=$ROOT
 ReadWritePaths=$DATA
+UMask=0077
+CapabilityBoundingSet=
 NoNewPrivileges=yes
 RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
@@ -397,7 +407,8 @@ UNIT
 	# an empty file as an empty database.
 	pw=""
 	if [ -n "$first" ]; then
-		install -m 0600 -o "$USER_NAME" /dev/null "$DATA/monitor.db"
+		as_hub /bin/sh -c 'umask 077; set -C; : > "$1"' sh "$DATA/monitor.db" ||
+			die "无法以 $USER_NAME 创建数据库，未启动服务"
 		pw="$(new_password)"
 	fi
 
@@ -470,11 +481,25 @@ UNIT
 }
 
 # ---- password ----
-# Prints nothing on failure; the hub's own error reaches stderr. Running as root
-# is safe: SQLite gives the -wal and -shm files it creates the database file's
-# owner.
+# The database, its sidecars and their directory belong to the service.
+# Never open them with the installer's privileges, even during a reset.
+check_hub_user() {
+	command -v setpriv >/dev/null 2>&1 || die "需要 setpriv（安装 util-linux）"
+	hub_uid="$(id -u "$USER_NAME")" || die "找不到系统用户 $USER_NAME"
+	hub_gid="$(id -g "$USER_NAME")" || die "找不到 $USER_NAME 的主组"
+	[ "$hub_uid" -gt 0 ] && [ "$hub_gid" -gt 0 ] || die "$USER_NAME 不能使用 root 的 UID 或 GID"
+	as_hub /bin/true || die "无法切换到系统用户 $USER_NAME"
+}
+
+as_hub() (
+	cd /
+	umask 077
+	exec setpriv --reuid "$hub_uid" --regid "$hub_gid" --clear-groups --no-new-privs \
+		/usr/bin/env -i PATH=/usr/bin:/bin "$@" </dev/null
+)
+
 new_password() {
-	"$BIN" --db "$DATA/monitor.db" --reset-password | sed -n 's/^Emergency password: //p'
+	as_hub "$BIN" --db "$DATA/monitor.db" --reset-password | sed -n 's/^Emergency password: //p'
 }
 
 reset_password() {
@@ -483,6 +508,7 @@ reset_password() {
 		die "这台机器上没有装 monitor hub"
 	fi
 	confirm "重置面板密码？所有已登录的会话都会被登出" || return 0
+	check_hub_user
 	pw="$(new_password)"
 	# Versions without the flag report "unknown argument" on stderr.
 	[ -n "$pw" ] || die "重置失败。上面提示 unknown argument 的话是 hub 版本太旧，先升级"

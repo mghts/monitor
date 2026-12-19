@@ -1192,8 +1192,8 @@ impl Db {
         Ok(Batch { conn, lost: &self.lost })
     }
 
-    /// The writer with the reports' batch left open, for reads on the reports'
-    /// own path: through [`Db::conn`] they would commit it at their own rate.
+    /// Read the latest state without forcing a commit at the reader's rate.
+    /// Use `conn` instead for independent writes and committed exports.
     fn current(&self) -> MutexGuard<'_, Connection> {
         lock(&self.conn)
     }
@@ -1293,8 +1293,25 @@ impl Db {
     /// a failed write must not leave the password changed and the caller
     /// signed out, or the old account bound to a removed GitHub login.
     pub fn set_many(&self, values: &[(&str, &str)], session: Option<(&str, i64)>) -> Result<()> {
+        self.save_settings(values, session, None).map(|_| ())
+    }
+
+    /// Reading the request body or hashing a password can outlive a session.
+    /// Check it in the same transaction that applies the change, including
+    /// issuing any replacement session. Local operations have no caller.
+    pub fn save_settings(
+        &self,
+        values: &[(&str, &str)],
+        session: Option<(&str, i64)>,
+        caller: Option<&str>,
+    ) -> Result<bool> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
+        if let Some(hash) = caller {
+            if !tx.prepare_cached(VALID_SESSION)?.exists(params![hash, Utc::now().timestamp()])? {
+                return Ok(false);
+            }
+        }
         for &(key, value) in values {
             match key {
                 "github_allowed_users" => {
@@ -1315,7 +1332,7 @@ impl Db {
             )?;
         }
         tx.commit()?;
-        Ok(())
+        Ok(true)
     }
 
     #[cfg(test)]
@@ -1323,12 +1340,24 @@ impl Db {
         self.set_many(&[("github_allowed_users", list)], None)
     }
 
+    #[cfg(test)]
+    pub fn bind_github(&self, login: &str, id: &str) -> Result<Option<String>> {
+        self.github_login(login, id, None)
+    }
+
     /// The GitHub account id `login` is bound to, binding it to `id` when it has
     /// none; `None` when the allow list no longer names it. The list is read
     /// again under the writer lock: a save that removed the name during the
     /// OAuth exchange would otherwise be followed by a binding the removal was
     /// meant to clear.
-    pub fn bind_github(&self, login: &str, id: &str) -> Result<Option<String>> {
+    /// Issue the session in that transaction so a restore or an account edit
+    /// cannot intervene between admitting the user and creating the session.
+    pub fn github_login(
+        &self,
+        login: &str,
+        id: &str,
+        session: Option<(&str, i64)>,
+    ) -> Result<Option<String>> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let list = setting(&tx, "github_allowed_users")?.unwrap_or_default();
@@ -1337,14 +1366,23 @@ impl Db {
         }
         let ids = setting(&tx, crate::auth::GITHUB_IDS)?.unwrap_or_default();
         if let Some(bound) = crate::auth::bound_id(&ids, login) {
-            return Ok(Some(bound.to_owned()));
+            if bound != id {
+                return Ok(Some(bound.to_owned()));
+            }
+        } else {
+            let pair = format!("{login}:{id}");
+            put_setting(
+                &tx,
+                crate::auth::GITHUB_IDS,
+                &if ids.is_empty() { pair } else { format!("{ids},{pair}") },
+            )?;
         }
-        let pair = format!("{login}:{id}");
-        put_setting(
-            &tx,
-            crate::auth::GITHUB_IDS,
-            &if ids.is_empty() { pair } else { format!("{ids},{pair}") },
-        )?;
+        if let Some((hash, expires)) = session {
+            tx.execute(
+                "INSERT INTO session (token_hash, expires_at) VALUES (?1, ?2)",
+                params![hash, expires],
+            )?;
+        }
         tx.commit()?;
         Ok(Some(id.to_owned()))
     }
@@ -1352,7 +1390,7 @@ impl Db {
     // ---- nodes ----
 
     pub fn nodes(&self) -> Result<Vec<Node>> {
-        let conn = self.conn();
+        let conn = self.current();
         let mut stmt = conn.prepare_cached(&format!("SELECT {NODE_COLUMNS} FROM node ORDER BY sort, id"))?;
         let rows = stmt.query_map([], |r| Ok(row_to_node(r)))?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -1360,10 +1398,19 @@ impl Db {
 
     pub fn node(&self, id: i64) -> Result<Option<Node>> {
         Ok(self
-            .conn()
+            .current()
             .prepare_cached(&format!("SELECT {NODE_COLUMNS} FROM node WHERE id = ?1"))?
             .query_row([id], |r| Ok(row_to_node(r)))
             .optional()?)
+    }
+
+    /// A history request only needs the visibility flag, not the complete
+    /// node record (including its token). Only an explicit 1 is public.
+    pub fn node_public(&self, id: i64) -> bool {
+        self.current()
+            .prepare_cached("SELECT 1 FROM node WHERE id=?1 AND public=1")
+            .and_then(|mut stmt| stmt.exists([id]))
+            .unwrap_or(false)
     }
 
     /// Creates a node and returns its id.
@@ -1561,6 +1608,16 @@ impl Db {
         Ok(())
     }
 
+    /// Do not overwrite a manual edit made after housekeeping read the node.
+    pub fn renew_expiry(&self, node: &Node, date: &str) -> Result<bool> {
+        Ok(self.conn().execute(
+            "UPDATE node SET expires_at=?1 WHERE id=?2 AND expires_at=?3
+             AND billing_cycle=?4 AND billing_timezone=?5 AND token=?6",
+            params![date, node.id, node.expires_at, node.billing_cycle, node.billing_timezone, node.token],
+        )? == 1)
+    }
+
+    #[cfg(test)]
     pub fn set_expiry(&self, id: i64, date: &str) -> Result<()> {
         self.conn().execute("UPDATE node SET expires_at=?2 WHERE id=?1", params![id, date])?;
         Ok(())
@@ -1619,7 +1676,11 @@ impl Db {
     }
 
     pub fn node_by_token(&self, token: &str) -> Result<Option<i64>> {
-        Ok(self.conn().query_row("SELECT id FROM node WHERE token = ?1", [token], |r| r.get(0)).optional()?)
+        Ok(self
+            .current()
+            .prepare_cached("SELECT id FROM node WHERE token = ?1")?
+            .query_row([token], |r| r.get(0))
+            .optional()?)
     }
 
     /// Stores the facts an agent sends on connect and again whenever they change,
@@ -1719,7 +1780,7 @@ impl Db {
     /// disk. This is the only reader, so the rule lives in one place.
     pub fn all_traffic(&self) -> HashMap<i64, Traffic> {
         let hub = self.hub_zone();
-        let conn = self.conn();
+        let conn = self.current();
         let Ok(mut stmt) = conn.prepare_cached(
             "SELECT t.node_id, t.total_rx, t.total_tx, t.month_rx, t.month_tx, t.month_start,
                     t.day_rx, t.day_tx, t.day_start, n.traffic_reset_day, n.traffic_reset_time,
@@ -3003,7 +3064,7 @@ impl Db {
 
     pub fn session_valid(&self, token_hash: &str) -> bool {
         self.current()
-            .prepare_cached("SELECT 1 FROM session WHERE token_hash=?1 AND expires_at > ?2")
+            .prepare_cached(VALID_SESSION)
             .and_then(|mut stmt| stmt.exists(params![token_hash, Utc::now().timestamp()]))
             .unwrap_or(false)
     }
@@ -3038,6 +3099,8 @@ impl Db {
         Ok(())
     }
 }
+
+const VALID_SESSION: &str = "SELECT 1 FROM session WHERE token_hash=?1 AND expires_at > ?2";
 
 /// Turns one finished bucket into a row per probe, stamped with the bucket's
 /// start so every series lands on the same grid.
@@ -3134,7 +3197,7 @@ fn row_to_node(r: &rusqlite::Row<'_>) -> Node {
     let node = Node {
         id: n(),
         name: s(),
-        public: r.get::<_, bool>(col()).unwrap_or(true),
+        public: r.get::<_, i64>(col()).ok() == Some(1),
         sort: n(),
         price: r.get::<_, f64>(col()).unwrap_or(0.0),
         currency: s(),
@@ -3476,6 +3539,19 @@ mod tests {
     }
 
     #[test]
+    fn a_revoked_session_cannot_finish_an_in_flight_settings_change() {
+        let db = db();
+        db.replace_password("old").unwrap();
+        db.create_session("caller", i64::MAX).unwrap();
+        db.drop_session("caller").unwrap();
+        let updates = [("admin_password_hash", "new"), ("public_page", "on")];
+        assert!(!db.save_settings(&updates, Some(("next", i64::MAX)), Some("caller")).unwrap());
+        assert_eq!(db.get("admin_password_hash").as_deref(), Some("old"));
+        assert_eq!(db.get("public_page"), None);
+        assert!(!db.session_valid("next"));
+    }
+
+    #[test]
     fn a_failed_settings_write_preserves_both_password_and_sessions() {
         let db = Db::open(":memory:").unwrap();
         db.replace_password("old").unwrap();
@@ -3508,6 +3584,11 @@ mod tests {
         let other = read_only(&scratch.0).unwrap();
         assert!(db.lookup("public_page").unwrap().is_none());
         assert!(!db.session_valid("visitor"));
+        assert_eq!(db.nodes().unwrap().len(), 1);
+        assert!(db.node(id).unwrap().is_some());
+        assert_eq!(db.node_by_token("token").unwrap(), Some(id));
+        assert!(!db.node_public(id));
+        assert!(db.all_traffic().contains_key(&id));
         assert_eq!(rows(&other), 0, "viewers must not commit agent writes");
         assert_eq!(rows(&db.current()), 1, "the writer reads its own batch");
         db.commit_batch();

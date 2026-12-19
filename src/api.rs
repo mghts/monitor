@@ -739,7 +739,7 @@ fn span(hours: i64, points: Option<i64>, now: i64) -> db::Span {
 /// only nodes explicitly published. `full` is the caller's own `authed`, passed
 /// in because the handler also needs it for the window ceiling.
 fn readable(app: &App, full: bool, id: i64) -> bool {
-    full || (app.public_page() && app.db.node(id).ok().flatten().is_some_and(|n| n.public))
+    full || (app.public_page() && app.db.node_public(id))
 }
 
 /// Per-connection read buffer for both WebSocket surfaces. The 128 KiB default
@@ -1093,7 +1093,15 @@ fn node_limits(reset_day: Option<u32>, price: Option<f64>, limit: Option<i64>) -
     None
 }
 
-fn base_error(base: Option<u32>) -> Option<&'static str> {
+fn plan_error(base: Option<u32>, mode: Option<&str>, expires: Option<&str>) -> Option<&'static str> {
+    if mode.is_some_and(|m| !matches!(m, "sum" | "max" | "up" | "down")) {
+        return Some("流量计算方式只能是 sum、max、up 或 down");
+    }
+    if expires.is_some_and(|s| {
+        s.len() != 10 || s.starts_with("0000") || !s.parse::<NaiveDate>().is_ok_and(|d| d.to_string() == s)
+    }) {
+        return Some("到期时间要填有效日期（YYYY-MM-DD），清空请传 null");
+    }
     base.filter(|b| ![1000, 1024].contains(b)).map(|_| "流量计量只能是 1000 或 1024")
 }
 
@@ -1172,7 +1180,13 @@ fn patch_error(node: &mut NodePatch) -> Option<&'static str> {
         }
     }
     node_limits(node.traffic_reset_day, node.price, node.traffic_limit)
-        .or_else(|| base_error(node.traffic_base))
+        .or_else(|| {
+            plan_error(
+                node.traffic_base,
+                node.traffic_mode.as_deref(),
+                node.expires_at.as_ref().and_then(|v| v.as_deref()),
+            )
+        })
         .or_else(|| billing_error(node.currency.as_mut(), node.billing_cycle.as_mut()))
         .or_else(|| reset_error(node.traffic_reset_time, node.billing_timezone.as_mut()))
         .or_else(|| pins(node))
@@ -1286,7 +1300,7 @@ pub async fn create_node(
     let Ok(Json(mut node)) = body else { return bad("节点数据格式不对") };
     if let Some(message) = name_error(&mut node.name)
         .or_else(|| node_limits(Some(node.traffic_reset_day), Some(node.price), Some(node.traffic_limit)))
-        .or_else(|| base_error(Some(node.traffic_base)))
+        .or_else(|| plan_error(Some(node.traffic_base), Some(&node.traffic_mode), node.expires_at.as_deref()))
         .or_else(|| group_error(&mut node.group))
         .or_else(|| billing_error(Some(&mut node.currency), Some(&mut node.billing_cycle)))
         .or_else(|| reset_error(Some(node.traffic_reset_time), Some(&mut node.billing_timezone)))
@@ -2408,6 +2422,7 @@ async fn fetch_theme(
         .send()
         .await
         .and_then(reqwest::Response::error_for_status)
+        .map_err(reqwest::Error::without_url)
         .with_context(unreachable)?;
     // The transfer stops at Content-Length, so checking it checks the body: a
     // header understating the archive cannot make more arrive. GitHub always
@@ -2419,7 +2434,7 @@ async fn fetch_theme(
         }
         None => refuse!("下载没有给出大小，无法确认它在 {} MiB 以内", MAX_THEME / 1024 / 1024),
     }
-    let archive = response.bytes().await.with_context(unreachable)?;
+    let archive = response.bytes().await.map_err(reqwest::Error::without_url).with_context(unreachable)?;
     // Checked here as well as in `unpack`, whose answer is written for an upload.
     // A proxy answers with a page of its own -- a block notice, a sign-in wall --
     // under a 200.
@@ -2588,6 +2603,8 @@ pub async fn settings(
     for key in READABLE_SETTINGS {
         let value = if *key == "custom_head" {
             crate::frontend::site_head(&app)
+        } else if *key == "public_page" {
+            if app.public_page() { "on" } else { "off" }.to_owned()
         } else {
             app.db.get(key).unwrap_or_default()
         };
@@ -2720,8 +2737,10 @@ pub async fn save_settings(
         }
     }
     let session = replacement.as_ref().map(|s| (s.hash.as_str(), s.expires));
-    if let Err(e) = app.db.set_many(&updates, session) {
-        return fail(e);
+    match app.db.save_settings(&updates, session, current_session(&headers).as_deref()) {
+        Ok(true) => {}
+        Ok(false) => return answer(StatusCode::UNAUTHORIZED, "登录已失效，请重新登录"),
+        Err(e) => return fail(e),
     }
     with_cookies(Json(json!({"ok": true})), [replacement.map(|s| s.cookie).unwrap_or_default()])
 }
@@ -3990,6 +4009,9 @@ mod tests {
             json!({"name": "x", "traffic_reset_day": 99}),
             json!({"name": "x", "price": -5.0}),
             json!({"name": "x", "traffic_limit": -1}),
+            json!({"name": "x", "traffic_mode": "upload"}),
+            json!({"name": "x", "expires_at": "2026-02-29"}),
+            json!({"name": "x", "expires_at": "tomorrow"}),
             json!({"name": "x", "currency": "USDT"}),
             json!({"name": "x", "currency": "港币"}),
             json!({"name": "x", "billing_cycle": "0m"}),
@@ -4020,7 +4042,8 @@ mod tests {
             assert_eq!(updated.status(), StatusCode::BAD_REQUEST, "update accepted {bad}");
         }
         assert_eq!(app.db.nodes().unwrap().len(), 1, "nothing was created");
-        let longest = json!({"name": "名".repeat(MAX_NAME)});
+        let longest =
+            json!({"name": "名".repeat(MAX_NAME), "expires_at": "2028-02-29", "traffic_mode": "up"});
         let created = create_node(
             Admin,
             axum::extract::State(app.clone()),
@@ -4044,6 +4067,12 @@ mod tests {
         );
         assert_eq!(updated.await.status(), StatusCode::OK);
         assert_eq!(app.db.node(id).unwrap().unwrap().traffic_base, 1000);
+        let clear = serde_json::from_value(json!({"expires_at": null})).unwrap();
+        assert_eq!(
+            update_node(Admin, State(app.clone()), Path(id), Ok(Json(clear))).await.status(),
+            StatusCode::OK
+        );
+        assert_eq!(app.db.node(id).unwrap().unwrap().expires_at, None);
     }
 
     /// A length with a name is stored under it, so a theme built for hub 1.3.0
@@ -4696,6 +4725,18 @@ mod tests {
         }
         assert!(app.registrations.locked(peer.ip()), "the register route counts its own failures");
         assert!(!app.throttle.locked(peer.ip()), "and the panel's sign-in page is not one of them");
+    }
+
+    #[test]
+    fn invalid_visibility_flags_do_not_publish_nodes() {
+        let app = app();
+        let id = node(&app, "private", false);
+        for flag in ["'unknown'", "2"] {
+            app.db.execute_for_test(&format!("UPDATE node SET public={flag}"));
+            assert!(!readable(&app, false, id));
+            assert!(visible_nodes(&app, false).unwrap().is_empty());
+            assert_eq!(visible_nodes(&app, true).unwrap().len(), 1);
+        }
     }
 
     #[test]

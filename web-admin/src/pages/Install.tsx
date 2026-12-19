@@ -42,11 +42,14 @@ export function useRegisterWindow() {
       .catch(() => {})
   }
 
+  useEffect(() => { sync() }, [])
+  // This hook belongs to the whole node table. An idle window needs no ticks.
+  const active = !!key && until > now
   useEffect(() => {
-    sync()
+    if (!active) return
     const timer = setInterval(() => setNow(Math.floor(Date.now() / 1000)), 1000)
     return () => clearInterval(timer)
-  }, [])
+  }, [active])
 
   return {
     key,

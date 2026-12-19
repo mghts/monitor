@@ -8,7 +8,7 @@ use std::net::IpAddr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::Argon2;
 use axum::extract::{ConnectInfo, Query, State};
@@ -333,17 +333,14 @@ pub async fn github_callback(
         Ok(access) => access,
         Err(e) => return unverified(&app, &headers, e),
     };
-    let user = match identify(&app, &access).await {
+    let session = NewSession::new(&app, &headers);
+    let user = match identify(&app, &access, &session).await {
         Ok(user) => user,
-        Err(e) => return sign_in_failed(&app, &headers, e),
-    };
-    let session = match issue_session(&app, &headers) {
-        Ok(cookie) => cookie,
         Err(e) => return sign_in_failed(&app, &headers, e),
     };
     app.github_callbacks.succeeded();
     crate::notify::signed_in(&app, &format!("GitHub {user}"), client_ip(&app, &headers, peer.ip()));
-    with_cookies(Redirect::to("/admin/nodes"), [clear_state(&app, &headers), session])
+    with_cookies(Redirect::to("/admin/nodes"), [clear_state(&app, &headers), session.cookie])
 }
 
 /// Redirects the browser back to the sign-in page with the reason, rather than
@@ -427,7 +424,7 @@ fn github_failed(e: reqwest::Error) -> anyhow::Error {
     } else {
         "hub 连不上 GitHub，检查它的网络后重新登录"
     };
-    anyhow::Error::from(e).context(Shown(shown.into()))
+    anyhow::Error::from(e.without_url()).context(Shown(shown.into()))
 }
 
 /// Exchanges the code for an access token. A failure here names no GitHub
@@ -446,7 +443,6 @@ async fn exchange(app: &App, code: &str) -> Result<String> {
     #[derive(Deserialize)]
     struct TokenResponse {
         access_token: Option<String>,
-        error_description: Option<String>,
     }
     let token: TokenResponse = app
         .http
@@ -455,14 +451,14 @@ async fn exchange(app: &App, code: &str) -> Result<String> {
         .json(&serde_json::json!({"client_id": id, "client_secret": secret, "code": code}))
         .send()
         .await
+        .and_then(reqwest::Response::error_for_status)
         .map_err(github_failed)?
         .json()
         .await
         .map_err(github_failed)?;
-    let Some(access) = token.access_token else {
+    let Some(access) = token.access_token.filter(|s| !s.is_empty()) else {
         // Typically an expired code, or a client secret that no longer matches.
-        let reason = token.error_description.unwrap_or_else(|| "no access token".into());
-        return Err(anyhow!(reason)
+        return Err(anyhow!("no access token")
             .context(Shown("GitHub 没有发放令牌，检查 Client Secret 是否正确后重新登录".into())));
     };
     Ok(access)
@@ -470,7 +466,7 @@ async fn exchange(app: &App, code: &str) -> Result<String> {
 
 /// Checks the account `access` belongs to against the allow list, returning the
 /// accepted login.
-async fn identify(app: &App, access: &str) -> Result<String> {
+async fn identify(app: &App, access: &str, session: &NewSession) -> Result<String> {
     #[derive(Deserialize)]
     struct GithubUser {
         login: String,
@@ -485,29 +481,21 @@ async fn identify(app: &App, access: &str) -> Result<String> {
         .await
         .map_err(github_failed)?;
     let status = response.status();
-    let body = response.text().await.map_err(github_failed)?;
-    // Decoding an error page into GithubUser would report "missing field login"
-    // instead of GitHub's actual message.
-    let user: GithubUser = serde_json::from_str(&body)
-        .with_context(|| format!("user response ({status}): {}", body.chars().take(200).collect::<String>()))
-        .context(Shown(format!("GitHub 没有返回用户信息（HTTP {}），重新登录再试", status.as_u16())))?;
-
-    admit(app, &user.login, &user.id.to_string())?;
+    if !status.is_success() {
+        refuse!("GitHub 没有返回用户信息（HTTP {}），重新登录再试", status.as_u16());
+    }
+    let user: GithubUser = response.json().await.map_err(github_failed)?;
+    admit(app, &user.login, &user.id.to_string(), session)?;
     info!("GitHub sign-in accepted for {}", user.login);
     Ok(user.login)
 }
 
 /// Admits a GitHub account whose login the allow list names, provided it is the
-/// account that login first signed in as. `Db::bind_github` decides both under
+/// account that login first signed in as. `Db::github_login` decides both under
 /// the writer lock; this turns its answer into the reason the sign-in page shows.
-fn admit(app: &App, login: &str, account: &str) -> Result<()> {
-    match app.db.bind_github(&login.to_lowercase(), account)? {
+fn admit(app: &App, login: &str, account: &str, session: &NewSession) -> Result<()> {
+    match app.db.github_login(&login.to_lowercase(), account, Some((&session.hash, session.expires)))? {
         None => {
-            // The list stays in the log and out of the reason, which the sign-in
-            // page shows: any GitHub account can reach that page, and a reason
-            // carrying the allow list would disclose the accounts worth phishing.
-            let list = app.db.get("github_allowed_users").unwrap_or_default();
-            warn!("GitHub user {login} is not on the allowed list {list:?}");
             refuse!("GitHub 用户 {login} 不在允许登录的名单里");
         }
         Some(bound) if bound != account => {
@@ -734,20 +722,38 @@ mod tests {
         assert_eq!(held(), 0);
     }
 
-    /// The binding rules are `Db::bind_github`'s and tested there. What `admit`
+    #[test]
+    fn a_failed_github_session_does_not_leave_a_binding() {
+        let app = shared();
+        app.db.set_github_allowed("alice").unwrap();
+        let session = NewSession::new(&app, &HeaderMap::new());
+        app.db.create_session(&session.hash, session.expires).unwrap();
+        assert!(admit(&app, "alice", "1", &session).is_err());
+        assert_eq!(app.db.get(GITHUB_IDS).as_deref().unwrap_or_default(), "");
+        assert!(admit(&app, "alice", "2", &NewSession::new(&app, &HeaderMap::new())).is_ok());
+        assert_eq!(app.db.get(GITHUB_IDS).as_deref(), Some("alice:2"));
+    }
+
+    /// The binding rules are `Db::github_login`'s and tested there. What `admit`
     /// adds is the case GitHub ignores, and refusals whose reason, which any
     /// GitHub account can be shown, names neither the list nor the bound account.
     #[test]
     fn github_admits_only_a_listed_name_and_only_the_account_it_first_bound() {
         let app = shared();
         app.db.set_github_allowed("Alice,bob").unwrap();
+        let sign_in = |login: &str, account: &str| {
+            let session = NewSession::new(&app, &HeaderMap::new());
+            let result = admit(&app, login, account, &session);
+            assert_eq!(app.db.session_valid(&session.hash), result.is_ok());
+            result
+        };
         let refused = |login: &str, account| {
-            let e = admit(&app, login, account).expect_err(login);
+            let e = sign_in(login, account).expect_err(login);
             e.downcast_ref::<Shown>().expect("a reason for the sign-in page").0.to_lowercase()
         };
 
-        assert!(admit(&app, "ALICE", "1001").is_ok(), "a listed name signs in whatever its case");
-        assert!(admit(&app, "alice", "1001").is_ok(), "and its account returns");
+        assert!(sign_in("ALICE", "1001").is_ok(), "a listed name signs in whatever its case");
+        assert!(sign_in("alice", "1001").is_ok(), "and its account returns");
         let reason = refused("alice", "2002");
         assert!(reason.contains("不是第一次登录时的那个账号") && !reason.contains("1001"), "{reason}");
         let reason = refused("mallory", "3003");

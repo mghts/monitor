@@ -525,8 +525,17 @@ RestartSec=5
 # start one with DynamicUser= and exits 226/NAMESPACE. DynamicUser= also implied
 # RestrictSUIDSGID=, which is therefore stated below.
 User=monitor-agent
+UMask=0077
+CapabilityBoundingSet=
 NoNewPrivileges=yes
 RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
 ProtectSystem=strict
 ${MANAGED_ARG:+StateDirectory=monitor-agent
 StateDirectoryMode=0700}

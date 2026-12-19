@@ -297,8 +297,8 @@ fn channels(app: &App) -> Vec<Channel> {
 /// refused credential or a malformed request fails identically every time, and
 /// retrying it would hold the queue for 20 s per alert.
 ///
-/// `reason` is the far end's own answer, for the log; `shown` is what the panel
-/// says, composed here from the status rather than quoted from the answer.
+/// Neither the log nor the panel should echo an error page, which can include
+/// the request URL, credentials, or multiple lines of untrusted text.
 struct Failure {
     retry: bool,
     reason: String,
@@ -351,7 +351,7 @@ async fn post(app: &App, channel: &Channel, note: &Note) -> Result<(), Failure> 
     // The URL is stripped from the error: Telegram's carries the bot token and a
     // webhook's is often the credential, and the error reaches both the journal
     // and the panel.
-    let mut response = request.send().await.map_err(|e| Failure {
+    let response = request.send().await.map_err(|e| Failure {
         retry: true,
         shown: if e.is_timeout() { "请求超时" } else { "连不上对方服务器" }.into(),
         reason: format!("{:#}", anyhow::Error::from(e.without_url())),
@@ -360,9 +360,6 @@ async fn post(app: &App, channel: &Channel, note: &Note) -> Result<(), Failure> 
     if status.is_success() {
         return Ok(());
     }
-    // The first chunk carries the reason (Telegram's `description`, Discord's
-    // `message`) without reading an error page of arbitrary length.
-    let head = response.chunk().await.ok().flatten().unwrap_or_default();
     let code = status.as_u16();
     let why = match (channel, code) {
         (_, 300..=399) => "地址发生了跳转，请填写跳转后的地址",
@@ -378,10 +375,7 @@ async fn post(app: &App, channel: &Channel, note: &Note) -> Result<(), Failure> 
     Err(Failure {
         retry: status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS,
         shown: format!("{why}（HTTP {code}）"),
-        reason: format!(
-            "{status}: {}",
-            String::from_utf8_lossy(&head).chars().take(300).collect::<String>().trim()
-        ),
+        reason: status.to_string(),
     })
 }
 

@@ -128,6 +128,7 @@ export function byName<T extends Pick<Node, "id" | "name" | "group">>(nodes: T[]
  * the hub places each, rather than wherever the next saved order would carry it.
  */
 export function keepOrder<T extends { id: number }>(ids: number[], items: T[]): T[] {
+  if (!ids.length) return items
   const byId = new Map(items.map((item) => [item.id, item]))
   const order = ids.flatMap((id) => byId.get(id) ?? [])
   const ordered = new Set(ids)
@@ -474,6 +475,12 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   return res.status === 204 ? (undefined as T) : json<T>(res)
 }
 
+/** Only a confirmed server-side logout lets the panel leave this page. */
+export async function logout() {
+  const result = await api<{ ok: boolean }>("/auth/logout", { method: "POST", signal: AbortSignal.timeout(15_000) })
+  if (result?.ok !== true) throw new ApiError(0, "Hub 未确认会话已注销")
+}
+
 /**
  * 4 MiB: the only size a reverse proxy must pass, whatever the file behind it
  * weighs. The hub accepts up to 8 MiB per request, so this can change without
@@ -524,12 +531,8 @@ export async function upload<T>(
  * Live node list. Uses the WebSocket the hub pushes every two seconds, falling
  * back to polling if it cannot be established.
  */
-export function useNodes() {
+export function useNodes(revoked: () => void) {
   const [nodes, setNodes] = useState<Node[] | null>(null)
-  // null until a frame reports it. The panel treats an explicit false as the
-  // session no longer being an admin one, so an unanswered first fetch must not
-  // read as that; see App.tsx.
-  const [admin, setAdmin] = useState<boolean | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [reload, setReload] = useState(0)
 
@@ -554,8 +557,8 @@ export function useNodes() {
       return api<{ nodes: Node[]; admin: boolean }>("/nodes", { signal: request.signal })
         .then((d) => {
           if (pending !== request) return
+          if (d.admin === false) return revoked()
           setNodes(d.nodes)
-          setAdmin(d.admin)
           setError(null)
         })
         .catch((e: Error) => {
@@ -564,7 +567,7 @@ export function useNodes() {
           // With the public page switched off, a revoked session receives a 401
           // here and on the stream, so the frame that would report admin=false
           // never arrives and the panel would retain the list it already had.
-          if (e instanceof ApiError && e.status === 401) setAdmin(false)
+          if (e instanceof ApiError && e.status === 401) revoked()
         })
         .finally(() => {
           clearTimeout(deadline)
@@ -615,8 +618,8 @@ export function useNodes() {
         }
         watch()
         stopFetch()
+        if (admin === false) return revoked()
         setNodes(nodes)
-        setAdmin(admin)
         setError(null)
         // The stream has returned; the poll was only covering for it.
         if (poll) {
@@ -663,7 +666,7 @@ export function useNodes() {
       document.removeEventListener("visibilitychange", visibility)
       pause()
     }
-  }, [reload])
+  }, [revoked, reload])
 
-  return { nodes, admin, error, refresh: () => setReload((n) => n + 1) }
+  return { nodes, error, refresh: () => setReload((n) => n + 1) }
 }

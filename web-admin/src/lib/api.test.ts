@@ -3,6 +3,7 @@ import assert from "node:assert/strict"
 import { badIfaceName, behind, byName, changes, configFields, configForm, configOverrides, configSections, configValues, currentIface, fits, GIB, gbOf, groupsOf, ifaceChoice, ifaceSpec, inGroup, keepOrder, loopbackOrigin, outdatedAgents, provisioningSite, provisionRefusal, shortAddress, trafficCorrection, upload, CHUNK } from "./api.ts"
 import { addMonths, bytes, clockSeconds, clockTime, hubZoneName, utcOffset, zoneOffset } from "./format.ts"
 import { agentPlatform, installCommand, registerCommand } from "./commands.ts"
+import { logout } from "./api.ts"
 
 // The same results as the hub's roll-over, which uses chrono's checked_add_months.
 assert.equal(addMonths("2026-11-20", 1), "2026-12-20")
@@ -227,6 +228,25 @@ for (const start of [twins, [...twins].reverse()]) {
   assert.deepEqual(kept([3, 4, 1, 2], [1, 2, 9, 8, 3, 4]), [3, 4, 1, 2, 9, 8])
   assert.deepEqual(kept([3, 1, 2], [2, 3]), [3, 2])
   assert.deepEqual(kept([], [2, 1]), [2, 1])
+}
+
+// A network failure, an error response or an unexpected JSON document must
+// never look like confirmation that the session is gone.
+{
+  const original = globalThis.fetch
+  globalThis.fetch = async () => { throw new TypeError("offline") }
+  await assert.rejects(logout)
+  for (const response of [new Response("failed", { status: 500 }), Response.json({}), Response.json({ ok: false })]) {
+    globalThis.fetch = async () => response
+    await assert.rejects(logout)
+  }
+  globalThis.fetch = async (url, init) => {
+    assert.equal(url, "/api/auth/logout")
+    assert.equal(init?.method, "POST")
+    return Response.json({ ok: true })
+  }
+  await logout()
+  globalThis.fetch = original
 }
 
 // Every chunk but the last can be aborted. Once the last lands the hub applies
