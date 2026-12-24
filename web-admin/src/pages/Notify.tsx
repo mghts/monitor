@@ -262,7 +262,10 @@ export function Notify({ nodes, refresh }: { nodes: Node[]; refresh: () => void 
       <OfflineNodes nodes={nodes} refresh={refresh} />
 
       <Card className="gap-4 p-5">
-        <h3 className="text-sm font-medium">事件</h3>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-sm font-medium">事件</h3>
+          <a href="/admin/diagnostics/notifications" className="text-sm underline underline-offset-4">设置解锁变化通知</a>
+        </div>
         <div className="grid gap-4 sm:grid-cols-3">
           <Field label="离线宽限期（分钟）" hint="持续离线达到此时间后通知，范围 1–30 分钟。">
             <Input type="number" min={1} max={30} value={text("notify_grace")} onChange={(e) => set("notify_grace", e.target.value)} />

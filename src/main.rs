@@ -29,6 +29,7 @@ mod api;
 mod auth;
 mod db;
 mod desktop_agent;
+mod diagnostics;
 mod frontend;
 mod notify;
 mod recurring;
@@ -57,6 +58,7 @@ pub type Shared = Arc<App>;
 
 pub struct App {
     pub db: Db,
+    diagnostic_cache: diagnostics::quality::Cache,
     /// Every connected agent: its outbound channel, the session that opened it,
     /// and its latest report. A single map, since connectivity and current
     /// figures are one fact about a node rather than two. See `agent_ws`.
@@ -121,6 +123,7 @@ impl App {
     fn new(db: Db, site: String, themes: PathBuf, notes: tokio::sync::mpsc::Sender<notify::Note>) -> Self {
         Self {
             db,
+            diagnostic_cache: Default::default(),
             agents: RwLock::default(),
             local_boot_id: None,
             local_agent_token_file: None,
@@ -751,6 +754,7 @@ async fn run() -> Result<()> {
     tokio::spawn(commit_batches(app.clone()));
     tokio::spawn(notify::deliver(app.clone(), inbox));
     tokio::spawn(notify::watch(app.clone()));
+    tokio::spawn(diagnostics::schedule(app.clone()));
 
     let listener = match bind_listener(args.listen, args.listen_defaulted).await {
         Ok(listener) => listener,
@@ -805,6 +809,10 @@ fn router(app: Shared) -> Router {
         .route("/api/me", get(api::me))
         .route("/api/site.css", get(frontend::site_css))
         .route("/api/nodes", get(api::nodes))
+        .route("/api/diagnostics", get(diagnostics::overview))
+        .route("/api/nodes/{id}/diagnostics", get(diagnostics::detail))
+        .route("/api/diagnostics/settings", get(diagnostics::settings).put(diagnostics::save))
+        .route("/api/diagnostics/run", post(diagnostics::run))
         .route("/api/nodes/{id}/metrics", get(api::metrics))
         .route("/api/ws", get(api::live_ws))
         .route("/api/themes/{short}/config", get(api::theme_config))
@@ -1205,6 +1213,9 @@ async fn housekeeping(app: Shared) {
                 Ok(folded) if folded > 1 => info!("folded {folded} hours of history into the hourly tier"),
                 Ok(_) => {}
                 Err(e) => warn!("folding history failed: {e:#}"),
+            }
+            if let Err(e) = diagnostics::prune(&history) {
+                warn!("maintaining diagnostics failed: {e:#}");
             }
             history.db.prune(keep)
         })

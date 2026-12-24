@@ -16,6 +16,8 @@ use tracing::{info, warn};
 use crate::recurring::Recurring;
 use crate::zone::Zone;
 
+mod diagnostics;
+
 /// The SQLite error code anywhere in `e`'s chain, to tell kinds of failure
 /// apart by.
 pub fn error_code(e: &anyhow::Error) -> Option<rusqlite::ErrorCode> {
@@ -260,7 +262,7 @@ CREATE TABLE IF NOT EXISTS session (
 /// cannot: `open` runs `SCHEMA` before migrating, and on an older file the
 /// column is not there yet. `an_upgraded_release_matches_a_fresh_database`
 /// holds every migration to these rules, starting from v1.0.0's schema.
-const SCHEMA_VERSION: i64 = 16;
+const SCHEMA_VERSION: i64 = 17;
 
 /// Adds a column older databases lack. A duplicate column indicates the
 /// migration has already run; every other error must propagate.
@@ -518,13 +520,15 @@ fn migrate(conn: &Connection, from: i64) -> Result<()> {
     if from < 16 {
         migrate_to_16(&tx)?;
     }
+    // Fresh files skip older migrations. Idempotent for restores and rollback.
+    tx.execute_batch(diagnostics::SCHEMA)?;
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     tx.commit()?;
     Ok(())
 }
 
 /// Every table this build keeps.
-const TABLES: [&str; 10] = [
+const TABLES: [&str; 12] = [
     "setting",
     "node",
     "traffic",
@@ -535,11 +539,13 @@ const TABLES: [&str; 10] = [
     "session",
     "metric_hour",
     "ping_hour",
+    "diagnostic",
+    "diagnostic_change",
 ];
 
-/// The tables `migrate_to_11` adds. A backup taken before it lacks them and is
+/// Tables added after the first release. A backup taken before it lacks them and is
 /// still a backup this build restores.
-const HOURLY_TABLES: [&str; 2] = ["metric_hour", "ping_hour"];
+const ADDED_TABLES: [&str; 4] = ["metric_hour", "ping_hour", "diagnostic", "diagnostic_change"];
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Registration {
@@ -2949,9 +2955,9 @@ impl Db {
         if plotted > 0 {
             refuse!("文件里有视图或触发器，不是 hub 导出的备份");
         }
-        // The hourly tables are created by the migration below; their columns are
+        // The added tables are created by the migration below; their columns are
         // compared with the rest once it has run.
-        for table in TABLES.iter().filter(|t| !HOURLY_TABLES.contains(t)) {
+        for table in TABLES.iter().filter(|t| !ADDED_TABLES.contains(t)) {
             let found: i64 = candidate.query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
                 [table],
@@ -5068,7 +5074,7 @@ mod tests {
         // One row per table, plus the id high marks `open` records.
         assert_eq!(
             upgraded.len(),
-            TABLES.len() - HOURLY_TABLES.len() + ID_TABLES.len(),
+            TABLES.len() - ADDED_TABLES.len() + ID_TABLES.len(),
             "every row survives: {upgraded:#?}"
         );
 

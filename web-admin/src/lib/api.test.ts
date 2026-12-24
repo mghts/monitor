@@ -270,3 +270,32 @@ for (const start of [twins, [...twins].reverse()]) {
   assert.deepEqual(signals, [undefined])
   assert.notEqual(ids[3], ids[0])
 }
+
+// Diagnostics use the same protocol and time limits as the hub. Zero and false
+// are real source results, and an errored sample can still have a previous value.
+{
+  const { describe, move, sampleText, toggle, validate } = await import("./diagnostics.ts")
+  const order = ["netflix", "youtube", "prime"]
+  assert.deepEqual(move(order, 2, 0), ["prime", "netflix", "youtube"])
+  assert.deepEqual(move(order, -1, 0), order)
+  assert.deepEqual(toggle(order, "youtube"), ["netflix", "prime"])
+  assert.deepEqual(order, ["netflix", "youtube", "prime"])
+  assert.equal(describe({ status: "observed", score: 0, vpn: false }, true), "滥用置信分 0 · VPN 否")
+  assert.equal(describe({ status: "reachable" }), "网页可达")
+  assert.equal(sampleText({ at: 1, confirming: false, error: "timeout", result: { status: "available" } }), "请求超时 · 上次 可用")
+  assert.equal(sampleText({ at: 0, confirming: false, error: "dns_error", result: null }), "DNS 查询失败")
+  const cfg = {
+    revision: 0, media_hours: 12, quality_hours: 24, history_days: 90, timeout: 10, concurrency: 3, retries: 2,
+    sites: order, alerts: [], families: [4], home: ["prime"], display: "prefer4",
+    smtp: false, blacklist: true, recheck_ip: true, show_region: false, nodes: {},
+  }
+  assert.equal(validate(cfg), "")
+  assert.ok(validate({ ...cfg, display: "ipv6" }))
+  assert.ok(validate({ ...cfg, history_days: NaN }))
+  assert.ok(validate({ ...cfg, retries: 3 }))
+  const noChecks = { ...cfg, blacklist: false, nodes: { 1: { media: false, quality: true, public_media: false, public_quality: false, public_history: false, notify: false } } }
+  assert.ok(validate(noChecks))
+  assert.equal(validate({ ...noChecks, smtp: true }), "")
+  assert.equal(validate({ ...noChecks, extra_sources: true }), "")
+  assert.ok(validate({ ...cfg, media_hours: 1.5 }))
+}
