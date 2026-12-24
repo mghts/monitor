@@ -1,8 +1,10 @@
-//! Opt-in checks are scheduled by the hub and run at the node's exit.
+//! Network checks are scheduled by the hub and run at the node's exit.
 //! Results are scoped to the WebSocket session and configuration revision.
 pub mod quality;
+mod theme;
+pub(crate) use theme::valid_display;
 mod web;
-pub use web::{detail, overview, run, save, settings};
+pub use web::{admin_detail, detail, overview, run, save, settings};
 
 use crate::{agent_ws, notify, App, Shared};
 use anyhow::{ensure, Result};
@@ -15,7 +17,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tracing::warn;
 
-const SITES: &[(&str, &str)] = &[
+pub(crate) const SITES: &[(&str, &str)] = &[
     ("netflix", "Netflix"),
     ("netflix_cdn", "Netflix Preferred CDN"),
     ("disney", "Disney+"),
@@ -53,6 +55,24 @@ struct Policy {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
+struct NewNodes {
+    media: bool,
+    quality: bool,
+}
+
+impl Default for NewNodes {
+    fn default() -> Self {
+        Self { media: true, quality: true }
+    }
+}
+
+fn valid_sites(list: &[String]) -> bool {
+    list.len() <= SITES.len()
+        && list.iter().enumerate().all(|(i, k)| SITES.iter().any(|(id, _)| id == k) && !list[..i].contains(k))
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Config {
     revision: u64,
     media_hours: i64,
@@ -60,9 +80,7 @@ pub struct Config {
     history_days: i64,
     families: Vec<u8>,
     sites: Vec<String>,
-    home: Vec<String>,
-    display: String,
-    show_region: bool,
+    new_nodes: NewNodes,
     alerts: Vec<String>,
     smtp: bool,
     blacklist: bool,
@@ -87,9 +105,7 @@ impl Default for Config {
             families: vec![4, 6],
             alerts: sites.iter().filter(|k| !k.ends_with("_cdn")).cloned().collect(),
             sites,
-            home: vec![],
-            display: "prefer4".into(),
-            show_region: false,
+            new_nodes: NewNodes::default(),
             smtp: false,
             blacklist: true,
             extra_sources: false,
@@ -111,15 +127,17 @@ impl Config {
             && (1..=6).contains(&self.concurrency)
             && self.retries <= 2
             && matches!(self.families.as_slice(), [4] | [6] | [4, 6])
-            && matches!(self.display.as_str(), "prefer4" | "both" | "ipv4" | "ipv6")
-            && [&self.sites, &self.home, &self.alerts].iter().all(|list| {
-                list.len() <= SITES.len()
-                    && list
-                        .iter()
-                        .enumerate()
-                        .all(|(i, k)| SITES.iter().any(|(id, _)| id == k) && !list[..i].contains(k))
-            })
+            && valid_sites(&self.sites)
+            && valid_sites(&self.alerts)
             && self.nodes.keys().all(|id| *id > 0)
+    }
+    pub(crate) fn join(&mut self, id: i64) {
+        let media = self.new_nodes.media && !self.sites.is_empty();
+        let quality = self.new_nodes.quality && (self.blacklist || self.smtp || self.extra_sources);
+        if media || quality {
+            self.nodes.insert(id, Policy { media, quality, ..Policy::default() });
+            self.revision = self.revision.saturating_add(1);
+        }
     }
     fn read(app: &App) -> Result<Self> {
         let cfg: Self = match app.db.lookup("diagnostics")? {
@@ -615,13 +633,57 @@ mod tests {
             revision: 1,
             families: vec![4],
             sites: vec!["youtube".into(), "netflix".into()],
-            home: vec!["youtube".into()],
             ..Config::default()
         };
         cfg.nodes.insert(id, Policy { media: true, public_media: true, notify: true, ..Default::default() });
         app.db.set("diagnostics", &serde_json::to_string(&cfg).unwrap()).unwrap();
+        app.db.set("theme_config:default", r#"{"networkChecks":{"home":["youtube"]}}"#).unwrap();
         (app, id, cfg)
     }
+    #[test]
+    fn new_nodes_inherit_checks_only_on_creation_and_never_inherit_public_access() {
+        let app = App::for_test(Db::open(":memory:").unwrap());
+        let node = Node { public: true, ..Default::default() };
+        let first = app.db.create_node(&node, "one").unwrap();
+        let mut cfg = Config::read(&app).unwrap();
+        let policy = &cfg.nodes[&first];
+        assert!(policy.media && policy.quality);
+        assert!(!policy.notify && !policy.public_media && !policy.public_quality && !policy.public_history);
+        cfg.nodes.get_mut(&first).unwrap().media = false;
+        cfg.new_nodes.quality = false;
+        app.db.set("diagnostics", &serde_json::to_string(&cfg).unwrap()).unwrap();
+
+        let until = Utc::now().timestamp() + crate::api::REGISTER_WINDOW;
+        app.db.set("register_until", &until.to_string()).unwrap();
+        app.db.set("register_key", "test").unwrap();
+        assert_eq!(
+            app.db.register_node(&node, "two", "test", until).unwrap(),
+            crate::db::Registration::Created
+        );
+        let second = app.db.node_by_token("two").unwrap().unwrap();
+        let mut next = Config::read(&app).unwrap();
+        assert!(next.revision > cfg.revision);
+        assert!(!next.nodes[&first].media && next.nodes[&first].quality);
+        assert!(next.nodes[&second].media && !next.nodes[&second].quality);
+        next.new_nodes.media = false;
+        app.db.set("diagnostics", &serde_json::to_string(&next).unwrap()).unwrap();
+        let third = app.db.create_node(&node, "three").unwrap();
+        assert!(!Config::read(&app).unwrap().nodes.contains_key(&third));
+    }
+
+    #[test]
+    fn theme_preferences_only_accept_known_platforms_and_presentation_fields() {
+        assert!(valid_display(&json!({"home":["youtube"],"details":null})));
+        for invalid in [
+            json!({"home":["youtube","youtube"]}),
+            json!({"details":["unknown"]}),
+            json!({"display":"wrong"}),
+            json!({"public_quality":true}),
+        ] {
+            assert!(!valid_display(&invalid));
+        }
+    }
+
     #[test]
     fn invalid_input_and_secret_fields_are_not_forwarded() {
         assert!(!Config { concurrency: 0, ..Default::default() }.valid());
@@ -787,6 +849,25 @@ mod tests {
         cfg.nodes.get_mut(&id).unwrap().public_history = true;
         app.db.set("diagnostics", &serde_json::to_string(&cfg).unwrap()).unwrap();
         assert_eq!(body(read().await).await["changes"][0]["key"], "netflix");
+        app.db
+            .set("theme_config:default", r#"{"networkChecks":{"details":["youtube"],"show_time":false}}"#)
+            .unwrap();
+        let limited = body(read().await).await;
+        assert_eq!(limited["changes"], json!([]));
+        assert_eq!(limited["show_time"], false);
+        assert!(limited["families"]["4"]["media"].get("netflix").is_none());
+        let full = body(admin_detail(crate::api::Admin, State(app.clone()), Path(id)).await).await;
+        assert_eq!(full["changes"][0]["key"], "netflix");
+        assert_eq!(full["families"]["4"]["media"]["netflix"]["result"]["status"], "partial");
+        app.db
+            .set("theme_config:default", r#"{"networkChecks":{"home":["youtube"],"media":false}}"#)
+            .unwrap();
+        assert_eq!(read().await.status(), 404);
+        assert_eq!(
+            body(overview(State(app.clone()), HeaderMap::new()).await).await["home"],
+            json!(["youtube"])
+        );
+        app.db.set("theme_config:default", r#"{"networkChecks":{"home":["youtube"]}}"#).unwrap();
         cfg.nodes.get_mut(&id).unwrap().public_media = false;
         app.db.set("diagnostics", &serde_json::to_string(&cfg).unwrap()).unwrap();
         assert_eq!(read().await.status(), 404);

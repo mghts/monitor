@@ -1,3 +1,4 @@
+use super::theme::Display;
 use super::*;
 use crate::api::{answer, fail, Admin};
 use crate::auth::authed;
@@ -100,17 +101,29 @@ struct Access<'a> {
     cfg: &'a Config,
     policy: &'a Policy,
     admin: bool,
+    display: &'a Display,
 }
 impl Access<'_> {
     fn media(&self) -> bool {
-        self.policy.media && (self.admin || self.policy.public_media)
+        self.policy.media
+            && (self.admin || self.policy.public_media)
+            && self.display.media
+            && self
+                .display
+                .details
+                .as_ref()
+                .is_none_or(|keys| keys.iter().any(|k| self.cfg.sites.contains(k)))
     }
     fn quality(&self) -> bool {
-        self.policy.quality && (self.admin || self.policy.public_quality)
+        self.policy.quality && (self.admin || self.policy.public_quality) && self.display.quality
     }
     fn allowed(&self, kind: &str, key: &str) -> bool {
         match kind {
-            "media" => self.media() && self.cfg.sites.iter().any(|s| s == key),
+            "media" => {
+                self.media()
+                    && self.cfg.sites.iter().any(|s| s == key)
+                    && self.display.details.as_ref().is_none_or(|keys| keys.iter().any(|s| s == key))
+            }
             "quality" => {
                 self.quality()
                     && match key {
@@ -124,7 +137,7 @@ impl Access<'_> {
         }
     }
     fn history(&self) -> bool {
-        self.admin || self.policy.public_history
+        self.display.history && (self.admin || self.policy.public_history)
     }
     fn view(&self, snapshot: &Snapshot, summary: bool) -> Value {
         let mut out = json!({"families":{}});
@@ -144,13 +157,12 @@ impl Access<'_> {
             }
             for (kind, readings) in [("media", &f.media), ("quality", &f.quality)] {
                 for (key, sample) in readings {
-                    if !self.allowed(kind, key)
-                        || (summary && !self.admin && (kind != "media" || !self.cfg.home.contains(key)))
-                    {
+                    if !self.allowed(kind, key) || (summary && !self.admin && kind != "media") {
                         continue;
                     }
                     row[kind][key] = json!({"at":sample.at,"result":sample.value,"error":sample.error,"confirming":sample.pending.is_some()});
                     if self.cfg.dns_check
+                        && self.display.show_dns
                         && kind == "media"
                         && sample.pending.is_none()
                         && sample.error.is_none()
@@ -175,7 +187,11 @@ pub async fn overview(State(app): State<Shared>, headers: HeaderMap) -> Response
         }
         let cfg = Config::read(&app)?;
         let mut rows = json!({});
-        let home: Vec<_> = cfg.home.iter().filter(|key| cfg.sites.contains(key)).collect();
+        let theme = Display::read(&app)?;
+        let home: Vec<_> = theme.home.into_iter().filter(|key| cfg.sites.contains(key)).collect();
+        // The admin overview doubles as the management dashboard. Visitors
+        // get only the selected home platforms, independent of detail tabs.
+        let summary = Display { details: (!admin).then(|| home.clone()), ..Display::default() };
         let states = if admin {
             app.agents
                 .read()
@@ -206,7 +222,12 @@ pub async fn overview(State(app): State<Shared>, headers: HeaderMap) -> Response
                     continue;
                 }
                 let default = Policy::default();
-                let access = Access { cfg: &cfg, policy: cfg.nodes.get(&node.id).unwrap_or(&default), admin };
+                let access = Access {
+                    display: &summary,
+                    cfg: &cfg,
+                    policy: cfg.nodes.get(&node.id).unwrap_or(&default),
+                    admin,
+                };
                 if !admin && !access.media() {
                     continue;
                 }
@@ -217,7 +238,7 @@ pub async fn overview(State(app): State<Shared>, headers: HeaderMap) -> Response
                 rows[node.id.to_string()] = row;
             }
         }
-        Ok(Json(json!({"nodes":rows,"home":home,"display":cfg.display,"show_region":cfg.show_region}))
+        Ok(Json(json!({"nodes":rows,"home":home,"display":theme.display,"show_region":theme.show_region}))
             .into_response())
     })
 }
@@ -228,21 +249,29 @@ pub async fn detail(State(app): State<Shared>, headers: HeaderMap, Path(id): Pat
         if !admin && (!app.public_page() || !app.db.node_public(id)) {
             return Ok(answer(StatusCode::UNAUTHORIZED, "需要登录后查看"));
         }
-        let cfg = Config::read(&app)?;
-        let policy = cfg.nodes.get(&id).cloned().unwrap_or_default();
-        let access = Access { cfg: &cfg, policy: &policy, admin };
-        if !access.media() && !access.quality() {
-            return Ok(answer(StatusCode::NOT_FOUND, "暂无公开检测结果"));
-        }
-        let mut out = access.view(&app.db.diagnostic(id)?, false);
-        out["enabled"] =
-            json!({"media":access.media(),"quality":access.quality(),"history":access.history()});
-        if access.history() {
-            let mut changes =
-                app.db.diagnostic_changes(id, Utc::now().timestamp() - cfg.history_days * 86400)?;
-            changes.retain(|c| cfg.families.contains(&c.family) && access.allowed(&c.kind, &c.key));
-            out["changes"] = json!(changes);
-        }
-        Ok(Json(out).into_response())
+        report(&app, id, admin, &Display::read(&app)?)
     })
+}
+
+pub async fn admin_detail(_: Admin, State(app): State<Shared>, Path(id): Path<i64>) -> Response {
+    respond(|| report(&app, id, true, &Display::default()))
+}
+
+fn report(app: &App, id: i64, admin: bool, display: &Display) -> Result<Response> {
+    let cfg = Config::read(app)?;
+    let policy = cfg.nodes.get(&id).cloned().unwrap_or_default();
+    let access = Access { cfg: &cfg, policy: &policy, admin, display };
+    if !access.media() && !access.quality() {
+        return Ok(answer(StatusCode::NOT_FOUND, "暂无公开检测结果"));
+    }
+    let mut out = access.view(&app.db.diagnostic(id)?, false);
+    out["show_time"] = display.show_time.into();
+    out["show_dns"] = display.show_dns.into();
+    out["enabled"] = json!({"media":access.media(),"quality":access.quality(),"history":access.history()});
+    if access.history() {
+        let mut changes = app.db.diagnostic_changes(id, Utc::now().timestamp() - cfg.history_days * 86400)?;
+        changes.retain(|c| cfg.families.contains(&c.family) && access.allowed(&c.kind, &c.key));
+        out["changes"] = json!(changes);
+    }
+    Ok(Json(out).into_response())
 }

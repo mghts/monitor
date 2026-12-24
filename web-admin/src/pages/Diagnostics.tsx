@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react"
-import { ArrowDown, ArrowUp, GripVertical } from "lucide-react"
 import { toast } from "sonner"
 
 import { Field, Segments, SwitchRow } from "@/components/common"
+import { SitePicker } from "@/components/ThemeChecks"
 import { DiagnosticResults } from "@/components/DiagnosticResults"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
@@ -10,12 +10,12 @@ import { Input } from "@/components/ui/input"
 import { Switch } from "@/components/ui/switch"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { api, type Node } from "@/lib/api"
-import { disabledPolicy, limits, move, sources, toggle, validate, type Config, type Policy, type Settings } from "@/lib/diagnostics"
+import { canEnable, changePolicies, disabledPolicy, limits, sources, validate, type Config, type Policy, type Settings } from "@/lib/diagnostics"
 
 const sections = [
   { key: "overview", label: "检测概览" }, { key: "nodes", label: "节点设置" },
   { key: "schedule", label: "检测设置" }, { key: "quality", label: "IP 质量" },
-  { key: "home", label: "首页展示" }, { key: "alerts", label: "变化通知" },
+  { key: "alerts", label: "变化通知" },
 ]
 const columns: [keyof Policy, string][] = [
   ["media", "流媒体"], ["quality", "IP 质量"], ["public_media", "公开流媒体"],
@@ -27,79 +27,92 @@ type Edit = { config: Config; patch: (values: Partial<Config>) => void }
 function NodeSettings({ nodes, config, patch }: Edit & { nodes: Node[] }) {
   const [query, setQuery] = useState("")
   const filtered = nodes.filter((n) => (n.name + " " + n.group).toLowerCase().includes(query.trim().toLowerCase()))
-  function turn(id: number, key: keyof Policy, on: boolean) {
-    const p = { ...disabledPolicy, ...config.nodes[id], [key]: on }
-    if (!p.media) { p.public_media = false; p.notify = false }
-    if (!p.quality) p.public_quality = false
-    if (!p.public_media && !p.public_quality) p.public_history = false
-    patch({ nodes: { ...config.nodes, [id]: p } })
-  }
+  const [ids, select] = useState<Set<number>>(new Set())
+  const [item, setItem] = useState<keyof Policy>("media")
+  const selected = filtered.filter((n) => ids.has(n.id))
+  const eligible = selected.filter((n) => canEnable(n, config.nodes[n.id] ?? disabledPolicy, item))
+  const turn = (targets: Node[], key: keyof Policy, on: boolean) =>
+    patch({ nodes: changePolicies(config.nodes, targets, key, on) })
   return (
-    <Card className="gap-4 overflow-hidden py-4">
-      <div className="space-y-2 px-4">
-        <h3 className="text-sm font-medium">检测与访客权限</h3>
+    <>
+      <Card className="gap-3 p-4">
+        <h3 className="text-sm font-medium">新节点自动加入</h3>
         <p className="text-xs leading-relaxed text-muted-foreground">
-          保存后自动调度。访客只能查看公开节点中获准公开的检测项。公开历史仅包含这些项目的变化，完整出口 IP 仅管理员可见。
+          默认适用于手动添加和自动注册的新服务器，修改后仅影响后续新增节点。有对应检测项目时，Agent 会自动访问所选服务。新节点默认不公开结果、不发送通知。
         </p>
-        <Input className="max-w-xs" value={query} onChange={(e) => setQuery(e.target.value)} aria-label="筛选节点" placeholder="搜索节点名称或分组" />
-      </div>
-      {filtered.length ? (
-        <Table className="max-sm:block">
-          <TableHeader className="max-sm:hidden"><TableRow>
-            <TableHead className="sticky left-0 bg-card pl-4">节点</TableHead>
-            {columns.map(([key, label]) => <TableHead key={key} className="text-center">{label}</TableHead>)}
-          </TableRow></TableHeader>
-          <TableBody className="max-sm:block">{filtered.map((n) => {
-            const p = config.nodes[n.id] ?? disabledPolicy
-            const enabled = {
-              media: true, quality: true, public_media: n.public && p.media, public_quality: n.public && p.quality,
-              public_history: n.public && (p.public_media || p.public_quality), notify: p.media,
-            }
-            return (
-              <TableRow key={n.id} className="max-sm:grid max-sm:grid-cols-2 max-sm:px-2 max-sm:py-2">
-                <TableCell className="col-span-2 bg-card pl-4 max-sm:flex max-sm:items-center max-sm:justify-between max-sm:pl-2 sm:sticky sm:left-0">
-                  <div title={n.name} className="max-w-40 truncate font-medium">{n.name}</div>
-                  <span className="text-xs text-muted-foreground">{n.public ? "公开节点" : "私有节点"}</span>
-                </TableCell>
-                {columns.map(([key, label]) => (
-                  <TableCell className="text-center max-sm:flex max-sm:items-center max-sm:justify-between" key={key}>
-                    <span className="text-xs sm:hidden">{label}</span>
-                    <Switch size="sm" aria-label={n.name + " " + label} checked={p[key]} disabled={!enabled[key] && !p[key]} onCheckedChange={(on) => turn(n.id, key, on)} />
-                  </TableCell>
-                ))}
-              </TableRow>
-            )
-          })}</TableBody>
-        </Table>
-      ) : <p className="p-4 text-center text-sm text-muted-foreground">{nodes.length ? "没有匹配的节点" : "请先添加节点"}</p>}
-    </Card>
-  )
-}
-
-function SitePicker({ sites, selected, onChange, label }: {
-  sites: Settings["sites"]; selected: string[]; onChange: (keys: string[]) => void; label: string
-}) {
-  const all = sites.map(([id]) => id)
-  const count = all.filter((key) => selected.includes(key)).length
-  return (
-    <Card className="gap-4 p-5">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <h3 className="text-sm font-medium">{label} · {count} / {all.length}</h3>
-        <div className="flex gap-1">
-          <Button variant="ghost" size="xs" onClick={() => onChange([...selected, ...all.filter((key) => !selected.includes(key))])}>全选</Button>
-          <Button variant="ghost" size="xs" onClick={() => onChange([])}>取消全选</Button>
+        <div className="flex flex-wrap gap-5">
+          <SwitchRow label="自动加入流媒体检测" checked={config.new_nodes.media}
+            onChange={(media) => patch({ new_nodes: { ...config.new_nodes, media } })} />
+          <SwitchRow label="自动加入 IP 质量检测" checked={config.new_nodes.quality}
+            onChange={(quality) => patch({ new_nodes: { ...config.new_nodes, quality } })} />
         </div>
-      </div>
-      {!sites.length && <p className="text-sm text-muted-foreground">请在检测设置中选择平台</p>}
-      <div className="grid gap-x-3 gap-y-2 sm:grid-cols-2 lg:grid-cols-3">
-        {sites.map(([key, name]) => (
-          <label key={key} className="flex cursor-pointer items-center gap-2 py-1 text-sm">
-            <input className="size-4 shrink-0 accent-primary" type="checkbox" checked={selected.includes(key)} onChange={() => onChange(toggle(selected, key))} />
-            {name}
-          </label>
-        ))}
-      </div>
-    </Card>
+      </Card>
+      <Card className="gap-4 overflow-hidden py-4">
+        <div className="space-y-3 px-4">
+          <h3 className="text-sm font-medium">检测与访客权限</h3>
+          <p className="text-xs leading-relaxed text-muted-foreground">
+            保存后自动调度。访客只能查看公开节点中获准公开的检测项。公开历史仅包含这些项目的变化，完整出口 IP 仅管理员可见。
+          </p>
+          <div className="flex flex-wrap items-center gap-3">
+            <Input className="max-w-xs" value={query} onChange={(e) => { setQuery(e.target.value); select(new Set()) }}
+              aria-label="筛选节点" placeholder="搜索节点名称或分组" />
+            <label className="flex items-center gap-2 text-sm">
+              <input type="checkbox" className="size-4 accent-primary" disabled={!filtered.length}
+                checked={filtered.length > 0 && selected.length === filtered.length}
+                ref={(el) => { if (el) el.indeterminate = selected.length > 0 && selected.length < filtered.length }}
+                onChange={(e) => select(new Set(e.target.checked ? filtered.map((n) => n.id) : []))} />
+              全选筛选结果（{filtered.length}）
+            </label>
+          </div>
+          {!!selected.length && <div className="flex flex-wrap items-center gap-2 rounded-lg bg-muted/60 p-3 text-sm">
+            <span>已选 {selected.length} 台</span>
+            <select className="rounded-md border bg-card px-2 py-1.5" aria-label="批量设置项目" value={item}
+              onChange={(e) => setItem(e.target.value as keyof Policy)}>
+              {columns.map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+            </select>
+            <Button size="sm" disabled={!eligible.length} onClick={() => turn(selected, item, true)}>批量开启</Button>
+            <Button size="sm" variant="outline" onClick={() => turn(selected, item, false)}>批量关闭</Button>
+            {eligible.length < selected.length && <span className="text-xs text-muted-foreground">
+              开启时跳过 {selected.length - eligible.length} 台不满足条件的节点
+            </span>}
+          </div>}
+        </div>
+        {filtered.length ? (
+          <Table className="max-sm:block">
+            <TableHeader className="max-sm:hidden"><TableRow>
+              <TableHead className="sticky left-0 bg-card pl-4">节点</TableHead>
+              {columns.map(([key, label]) => <TableHead key={key} className="text-center">{label}</TableHead>)}
+            </TableRow></TableHeader>
+            <TableBody className="max-sm:block">{filtered.map((n) => {
+              const p = config.nodes[n.id] ?? disabledPolicy
+              return (
+                <TableRow key={n.id} className="max-sm:grid max-sm:grid-cols-2 max-sm:px-2 max-sm:py-2">
+                  <TableCell className="col-span-2 bg-card pl-4 max-sm:flex max-sm:items-center max-sm:justify-between max-sm:pl-2 sm:sticky sm:left-0">
+                    <label className="flex min-w-0 items-center gap-2 font-medium">
+                      <input type="checkbox" className="size-4 shrink-0 accent-primary" checked={ids.has(n.id)} aria-label={"选择 " + n.name}
+                        onChange={(e) => {
+                          const next = new Set(ids)
+                          if (e.target.checked) next.add(n.id)
+                          else next.delete(n.id)
+                          select(next)
+                        }} />
+                      <span title={n.name} className="max-w-40 truncate">{n.name}</span>
+                    </label>
+                    <span className="text-xs text-muted-foreground">{n.public ? "公开节点" : "私有节点"}</span>
+                  </TableCell>
+                  {columns.map(([key, label]) => (
+                    <TableCell className="text-center max-sm:flex max-sm:items-center max-sm:justify-between" key={key}>
+                      <span className="text-xs sm:hidden">{label}</span>
+                      <Switch size="sm" aria-label={n.name + " " + label} checked={p[key]} disabled={!canEnable(n, p, key) && !p[key]} onCheckedChange={(on) => turn([n], key, on)} />
+                    </TableCell>
+                  ))}
+                </TableRow>
+              )
+            })}</TableBody>
+          </Table>
+        ) : <p className="p-4 text-center text-sm text-muted-foreground">{nodes.length ? "没有匹配的节点" : "请先添加节点"}</p>}
+      </Card>
+    </>
   )
 }
 
@@ -125,9 +138,9 @@ function Schedule({ config, patch, sites }: Edit & { sites: Settings["sites"] })
           checked={config.dns_check ?? false} onChange={(dns_check) => patch({ dns_check })} />
       </Card>
       <SitePicker label="流媒体与服务" sites={sites} selected={config.sites} onChange={(keys) => patch({
-        sites: keys, home: config.home.filter((id) => keys.includes(id)), alerts: config.alerts.filter((id) => keys.includes(id)),
+        sites: keys, alerts: config.alerts.filter((id) => keys.includes(id)),
       })} />
-      <p className="text-xs text-muted-foreground">停用项目会同时取消该项目的首页展示和变化通知。重新启用时可单独勾选。</p>
+      <p className="text-xs text-muted-foreground">停用后该项目会隐藏并取消变化通知。重新启用后将沿用各主题的展示设置。</p>
     </>
   )
 }
@@ -174,37 +187,6 @@ function Quality({ config, patch, stored, keys, change }: Edit & {
   )
 }
 
-function Home({ config, patch, sites }: Edit & { sites: Settings["sites"] }) {
-  const labels = Object.fromEntries(sites)
-  const order = config.home.filter((k) => labels[k])
-  const reorder = (from: number, to: number) => patch({ home: move(order, from, to) })
-  return (
-    <>
-      <Card className="gap-4 p-5">
-        <Field label="首页节点卡片" hint="仅向支持该功能的主题提供设置。访客只能看到获准公开的流媒体结果，取消所有勾选可隐藏摘要。">
-          <Segments label="首页协议" value={config.display} onPick={(display) => patch({ display })}
-            options={[{ key: "prefer4", label: "IPv4 优先" }, { key: "both", label: "双栈分行" }, { key: "ipv4", label: "仅 IPv4" }, { key: "ipv6", label: "仅 IPv6" }]} />
-        </Field>
-        <SwitchRow label="显示地区" checked={config.show_region} onChange={(show_region) => patch({ show_region })} />
-        {!!order.length && <div className="space-y-1 border-t pt-3">
-          <p className="mb-3 text-xs text-muted-foreground">拖动或使用箭头调整展示顺序</p>
-          {order.map((key, i) => (
-            <div key={key} draggable onDragStart={(e) => e.dataTransfer.setData("application/x-monitor-site", key)}
-              onDragOver={(e) => e.preventDefault()} onDrop={(e) => { e.preventDefault(); reorder(order.indexOf(e.dataTransfer.getData("application/x-monitor-site")), i) }}
-              className="flex cursor-grab items-center gap-2 rounded-md bg-muted/60 p-2 text-sm">
-              <GripVertical className="size-4 shrink-0 text-muted-foreground" />
-              <span className="flex-1">{labels[key]}</span>
-              <Button variant="ghost" size="xs" aria-label={"上移 " + labels[key]} disabled={!i} onClick={() => reorder(i, i - 1)}><ArrowUp /></Button>
-              <Button variant="ghost" size="xs" aria-label={"下移 " + labels[key]} disabled={i === order.length - 1} onClick={() => reorder(i, i + 1)}><ArrowDown /></Button>
-            </div>
-          ))}
-        </div>}
-      </Card>
-      <SitePicker label="展示项目" sites={sites} selected={config.home} onChange={(home) => patch({ home })} />
-    </>
-  )
-}
-
 export function Diagnostics({ nodes, notifications }: { nodes: Node[]; notifications: boolean }) {
   const [selection, select] = useState<{ notifications: boolean; tab: string }>()
   const tab = selection?.notifications === notifications ? selection.tab : notifications ? "alerts" : "overview"
@@ -216,6 +198,7 @@ export function Diagnostics({ nodes, notifications }: { nodes: Node[]; notificat
   const [version, reload] = useState(0)
   const [busy, setBusy] = useState(false)
   const dirty = !!draft || !!Object.keys(keys).length
+  const nodeIds = nodes.map((n) => n.id).join(",")
 
   useEffect(() => {
     const controller = new AbortController()
@@ -223,7 +206,7 @@ export function Diagnostics({ nodes, notifications }: { nodes: Node[]; notificat
       .then((data) => { if (!controller.signal.aborted) { setSaved(data); setError("") } })
       .catch((e: Error) => { if (!controller.signal.aborted) setError(e.message) })
     return () => controller.abort()
-  }, [version])
+  }, [version, nodeIds])
   useEffect(() => {
     if (!dirty) return
     const warn = (e: BeforeUnloadEvent) => { e.preventDefault(); e.returnValue = true }
@@ -282,7 +265,6 @@ export function Diagnostics({ nodes, notifications }: { nodes: Node[]; notificat
           else next[key] = value
           setKeys(next)
         }} />}
-        {tab === "home" && <Home config={config} patch={patch} sites={sites} />}
         {tab === "alerts" && <>
           <Card className="gap-2 p-5 text-sm">
             <h3 className="font-medium">解锁状态与地区变化</h3>

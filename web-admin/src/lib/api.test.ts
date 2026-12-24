@@ -274,7 +274,7 @@ for (const start of [twins, [...twins].reverse()]) {
 // Diagnostics use the same protocol and time limits as the hub. Zero and false
 // are real source results, and an errored sample can still have a previous value.
 {
-  const { describe, move, sampleText, toggle, validate } = await import("./diagnostics.ts")
+  const { changePolicies, disabledPolicy, describe, move, sampleText, toggle, validate } = await import("./diagnostics.ts")
   const order = ["netflix", "youtube", "prime"]
   assert.deepEqual(move(order, 2, 0), ["prime", "netflix", "youtube"])
   assert.deepEqual(move(order, -1, 0), order)
@@ -286,11 +286,25 @@ for (const start of [twins, [...twins].reverse()]) {
   assert.equal(sampleText({ at: 0, confirming: false, error: "dns_error", result: null }), "DNS 查询失败")
   const cfg = {
     revision: 0, media_hours: 12, quality_hours: 24, history_days: 90, timeout: 10, concurrency: 3, retries: 2,
-    sites: order, alerts: [], families: [4], home: ["prime"], display: "prefer4",
-    smtp: false, blacklist: true, recheck_ip: true, show_region: false, nodes: {},
+    sites: order, alerts: [], families: [4], new_nodes: { media: true, quality: true },
+    smtp: false, blacklist: true, recheck_ip: true, nodes: {},
   }
   assert.equal(validate(cfg), "")
-  assert.ok(validate({ ...cfg, display: "ipv6" }))
+  const targets = [{ id: 1, public: true }, { id: 2, public: false }, { id: 3, public: true }]
+  const original = { 4: disabledPolicy }
+  const active = changePolicies(original, targets.slice(0, 2), "media", true)
+  const visible = changePolicies(active, targets, "public_media", true)
+  assert.equal(visible[1].public_media, true)
+  assert.equal(visible[2].public_media, false)
+  assert.equal(visible[3], undefined)
+  assert.equal(active[1].public_media, false)
+  const history = changePolicies(visible, targets, "public_history", true)
+  const alerts = changePolicies(history, targets, "notify", true)
+  assert.equal(alerts[1].public_history, true)
+  assert.equal(alerts[2].public_history, false)
+  assert.equal(alerts[2].notify, true)
+  assert.equal(alerts[4], disabledPolicy)
+  assert.deepEqual(changePolicies(alerts, targets, "media", false)[1], disabledPolicy)
   assert.ok(validate({ ...cfg, history_days: NaN }))
   assert.ok(validate({ ...cfg, retries: 3 }))
   const noChecks = { ...cfg, blacklist: false, nodes: { 1: { media: false, quality: true, public_media: false, public_quality: false, public_history: false, notify: false } } }

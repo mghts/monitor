@@ -11,6 +11,32 @@ export const disabledPolicy: Policy = {
   media: false, quality: false, public_media: false, public_quality: false, public_history: false, notify: false,
 }
 
+type Target = { id: number; public: boolean }
+
+export function canEnable(node: Target, p: Policy, key: keyof Policy) {
+  switch (key) {
+    case "public_media": return node.public && p.media
+    case "public_quality": return node.public && p.quality
+    case "public_history": return node.public && (p.public_media || p.public_quality)
+    case "notify": return p.media
+    default: return true
+  }
+}
+
+export function changePolicies(current: Record<number, Policy>, targets: Target[], key: keyof Policy, on: boolean) {
+  const nodes = { ...current }
+  for (const node of targets) {
+    const p = { ...(current[node.id] ?? disabledPolicy) }
+    if (on && !canEnable(node, p, key)) continue
+    p[key] = on
+    if (!p.media) { p.public_media = false; p.notify = false }
+    if (!p.quality) p.public_quality = false
+    if (!p.public_media && !p.public_quality) p.public_history = false
+    nodes[node.id] = p
+  }
+  return nodes
+}
+
 export type Config = {
   revision: number
   media_hours: number
@@ -18,9 +44,7 @@ export type Config = {
   history_days: number
   families: number[]
   sites: string[]
-  home: string[]
-  display: string
-  show_region: boolean
+  new_nodes: Pick<Policy, "media" | "quality">
   alerts: string[]
   smtp: boolean
   blacklist: boolean
@@ -65,10 +89,6 @@ export function validate(config: Config) {
     return "已启用 IP 质量，请至少选择一个检测项目"
   }
   if (!config.sites.length && Object.values(config.nodes).some((p) => p.media)) return "已启用流媒体检测，请至少选择一个项目"
-  if (config.home.some((key) => config.sites.includes(key)) && (
-    (config.display === "ipv4" && !config.families.includes(4)) ||
-    (config.display === "ipv6" && !config.families.includes(6))
-  )) return "首页指定的协议未启用，请修改展示方式或检测协议"
   return ""
 }
 

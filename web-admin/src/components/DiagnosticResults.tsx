@@ -51,7 +51,7 @@ function Result({ sample, quality }: { sample?: Sample; quality?: boolean }) {
 }
 
 function Details({ node, settings, close }: { node: Node; settings: Settings; close: () => void }) {
-  const { data, error, refresh } = useResults<Report>("/nodes/" + node.id + "/diagnostics", false)
+  const { data, error, refresh } = useResults<Report>("/admin/nodes/" + node.id + "/diagnostics", false)
   const [view, setView] = useState("current")
   const names = { ...sources, ...Object.fromEntries(settings.sites) }
   return (

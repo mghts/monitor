@@ -1143,6 +1143,9 @@ impl Db {
 
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         migrate(&conn, if fresh { SCHEMA_VERSION } else { version })?;
+        let tx = conn.unchecked_transaction()?;
+        diagnostics::migrate_display(&tx)?;
+        tx.commit()?;
         // A file from a release that kept no high marks gets them now, from its
         // rows. Otherwise deleting the newest node or probe before the next one
         // is created would lose its id, and `next_id` would issue it again.
@@ -1500,6 +1503,7 @@ impl Db {
             "INSERT INTO ping_node (task_id, node_id) SELECT id, ?1 FROM ping_task WHERE auto_join",
             [id],
         )?;
+        diagnostics::join(&tx, id)?;
         tx.commit()?;
         Ok(id)
     }
@@ -3010,6 +3014,7 @@ impl Db {
         // on the live connection afterwards would revive old credentials until
         // the next write, possibly permanently if that write failed.
         let tx = candidate.transaction()?;
+        diagnostics::migrate_display(&tx)?;
         tx.execute("DELETE FROM session", [])?;
         put_setting(&tx, "origin_cdn_only", "off")?;
         put_setting(&tx, "register_key", "")?;

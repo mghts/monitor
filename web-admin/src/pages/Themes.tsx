@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState } from "react"
 import { Download, Palette, RefreshCw, SlidersHorizontal, Trash2, Upload } from "lucide-react"
 import { toast } from "sonner"
 
+import { ThemeChecks } from "@/components/ThemeChecks"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
@@ -11,7 +12,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Switch } from "@/components/ui/switch"
 
 import { ConfirmDialog, Help, TEXT_BOX } from "@/components/common"
-import { api, type ConfigField, configFields, configForm, configOverrides, configSections, configValues, fits, upload } from "@/lib/api"
+import { api, type ConfigField, configForm, configOverrides, configSections, configValues, fits, upload } from "@/lib/api"
 
 type Theme = {
   name: string
@@ -24,7 +25,7 @@ type Theme = {
   // 内置主题在二进制里，没有目录可删。装上一份同名的会顶替它，那一份就是普通
   // 主题，删掉之后内置的重新顶上。
   builtin: boolean
-  // theme.json 里声明的设置表单，原样转过来，由 configFields 挑出能画的字段。
+  // theme.json 里声明的设置表单，原样转过来，由 configForm 挑出能画的字段。
   config?: unknown
   settings_palette?: unknown
   // 主题包是否带 preview.png，由 hub 告知，卡片的高度一次排定，不因图片晚到而改变。
@@ -34,8 +35,9 @@ type Theme = {
 // 主题在 theme.json 里声明的设置。hub 只存与默认值不同的项，其余由主题用自己的默认值补上，
 // 所以主题作者日后改了某个默认值，没动过这一项的站点会跟着变。
 //
-// 长表单按分组切换，短表单直接列出各项。保存规则与原有主题兼容。
-function ThemeSettings({ theme, saved, onClose }: {
+// 所有主题共用网络检测展示分组，包括未声明自定义表单的主题。
+function ThemeSettings({ theme, saved, sites, onClose }: {
+  sites: [string, string][]
   theme: Theme
   saved: Record<string, unknown>
   onClose: () => void
@@ -43,7 +45,7 @@ function ThemeSettings({ theme, saved, onClose }: {
   const form = configForm(theme.config)
   const fields = form.filter((entry): entry is ConfigField => entry.type !== "title")
   const sections = configSections(form)
-  const paged = fields.length > 6 && sections.length > 1
+  const tabs = [...sections, { label: "首页展示" }, { label: "节点详情" }]
   const palette = theme.settings_palette === "neutral" ? "neutral" : undefined
   const title = useRef<HTMLHeadingElement>(null)
   const [current, setCurrent] = useState(0)
@@ -99,7 +101,7 @@ function ThemeSettings({ theme, saved, onClose }: {
       <DialogContent
         aria-describedby={undefined}
         onOpenAutoFocus={(e) => { e.preventDefault(); title.current?.focus() }}
-        data-theme-settings={paged ? "grouped" : "plain"}
+        data-theme-settings="grouped"
         data-settings-palette={palette}
         className="flex max-h-[calc(100dvh-1rem)] max-w-[calc(100%-1rem)] flex-col gap-0 overflow-hidden bg-card p-0 text-foreground sm:max-w-[45rem]"
       >
@@ -108,27 +110,23 @@ function ThemeSettings({ theme, saved, onClose }: {
         </DialogHeader>
         <form className="flex min-h-0 flex-1 flex-col" noValidate onSubmit={save}>
           <div className="theme-settings-body">
-            {paged && (
-              <nav className="theme-settings-nav" aria-label="设置分组">
-                {sections.map((section, index) => (
-                  <button
-                    key={index}
-                    type="button"
-                    aria-current={index === current ? "true" : undefined}
-                    onClick={() => setCurrent(index)}
-                  >
-                    {section.label}
-                  </button>
-                ))}
-              </nav>
-            )}
-            <div className="theme-settings-fields" key={paged ? current : "all"}>
-              {paged
-                ? sections[current].fields.map(input)
-                : form.map((entry, index) =>
-                  entry.type === "title"
-                    ? <h3 key={`title-${index}`} className="py-3 text-sm font-semibold">{entry.label}</h3>
-                    : input(entry))}
+            <nav className="theme-settings-nav" aria-label="设置分组">
+              {tabs.map((section, index) => (
+                <button
+                  key={index}
+                  type="button"
+                  aria-current={index === current ? "true" : undefined}
+                  onClick={() => setCurrent(index)}
+                >
+                  {section.label}
+                </button>
+              ))}
+            </nav>
+            <div className="theme-settings-fields" key={current}>
+              {current < sections.length ? sections[current].fields.map(input) : (
+                <ThemeChecks detail={current > sections.length} sites={sites} saved={base.networkChecks}
+                  change={(networkChecks) => setBase((old) => ({ ...old, networkChecks }))} />
+              )}
             </div>
           </div>
           <DialogFooter className="shrink-0 flex-row items-center gap-1.5 border-t px-3 py-3 sm:gap-2 sm:px-5">
@@ -192,6 +190,7 @@ function ThemeSettingField({ field, value, palette, setValue }: {
 }
 
 export function Themes() {
+  const [sites, setSites] = useState<[string, string][]>([])
   const [themes, setThemes] = useState<Theme[] | null>(null)
   const [busy, setBusy] = useState("")
   const [doomed, setDoomed] = useState<Theme | null>(null)
@@ -203,8 +202,8 @@ export function Themes() {
   // A failed reload keeps the list on screen; only a failed first load draws it
   // empty, keeping the install card in reach.
   const load = () =>
-    api<{ themes: Theme[] }>("/themes")
-      .then((data) => setThemes(data.themes))
+    api<{ themes: Theme[]; diagnostic_sites: [string, string][] }>("/themes")
+      .then((data) => { setThemes(data.themes); setSites(data.diagnostic_sites) })
       .catch((e: Error) => {
         toast.error(e.message)
         setThemes((themes) => themes ?? [])
@@ -375,11 +374,9 @@ export function Themes() {
                 <Button size="sm" variant={theme.selected ? "secondary" : "default"} disabled={theme.selected} onClick={() => select(theme.short)}>
                   {theme.selected ? "使用中" : "使用"}
                 </Button>
-                {configFields(theme.config).length > 0 && (
-                  <Button size="icon" variant="ghost" title="主题设置" aria-label="主题设置" onClick={() => configure(theme)}>
-                    <SlidersHorizontal />
-                  </Button>
-                )}
+                <Button size="icon" variant="ghost" title="主题设置" aria-label="主题设置" onClick={() => configure(theme)}>
+                  <SlidersHorizontal />
+                </Button>
                 {updatable(theme) && (
                   <Button
                     size="icon"
@@ -428,7 +425,7 @@ export function Themes() {
         </Dialog>
       )}
 
-      {configuring && <ThemeSettings {...configuring} onClose={() => setConfiguring(null)} />}
+      {configuring && <ThemeSettings sites={sites} {...configuring} onClose={() => setConfiguring(null)} />}
 
       {doomed && (
         <ConfirmDialog

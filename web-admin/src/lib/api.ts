@@ -204,7 +204,7 @@ export function configForm(config: unknown): (ConfigField | ConfigTitle)[] {
     if (typeof field !== "object" || field === null) return false
     if (field.type === "title") return typeof field.label === "string" && field.label !== ""
     const { key, type, label, help, options, min, max } = field
-    const ok = typeof key === "string" && key !== "" && !seen.has(key) && CONFIG_TYPES.includes(type)
+    const ok = typeof key === "string" && key !== "" && key !== "networkChecks" && !seen.has(key) && CONFIG_TYPES.includes(type)
       && text(label) && text(help)
       && (type !== "select" || (Array.isArray(options)
         && options.every((o) => typeof o?.value === "string" && o.value !== "" && text(o.label))))

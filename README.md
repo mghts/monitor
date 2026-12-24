@@ -10,7 +10,7 @@
 - 轻量高效：Rust 语言构建，低资源占用，极简高效
 - 自托管：完全掌控数据隐私，部署简单
 - 通知：节点掉线、流量、到期、登录和解锁变化，推送到 Telegram 或自定义 Webhook
-- [网络检测](NETWORK_CHECKS.md) 支持按节点检测 22 项平台与服务、SpamCop 黑名单、TCP 25 出站，分别控制公开范围和变化通知。
+- [网络检测](NETWORK_CHECKS.md) 支持按节点检测 22 项平台与服务、SpamCop 黑名单、TCP 25 出站，支持批量设置、按主题配置首页与详情。新节点默认加入流媒体和 IP 质量检测，不自动公开或通知。
 
 ## 组成
 
@@ -18,7 +18,7 @@
 |---|---|
 | [monitor](https://github.com/mghts/monitor) | hub：后台、API、公开页宿主 |
 | [agent](https://github.com/mghts/agent) | Linux、macOS、Windows 节点 Agent |
-| [monitor-theme-default](https://github.com/monitor-probe/monitor-theme-default) | 内置默认主题 |
+| [monitor-theme-default](web-theme.tar.gz) | 内置默认主题的静态安装包，校验值见 [web-theme.pin](web-theme.pin) |
 | [themes](https://github.com/monitor-probe/themes) | 主题站：收录第三方主题，提供在线预览 |
 
 ```

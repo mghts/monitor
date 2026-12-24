@@ -811,6 +811,7 @@ fn router(app: Shared) -> Router {
         .route("/api/nodes", get(api::nodes))
         .route("/api/diagnostics", get(diagnostics::overview))
         .route("/api/nodes/{id}/diagnostics", get(diagnostics::detail))
+        .route("/api/admin/nodes/{id}/diagnostics", get(diagnostics::admin_detail))
         .route("/api/diagnostics/settings", get(diagnostics::settings).put(diagnostics::save))
         .route("/api/diagnostics/run", post(diagnostics::run))
         .route("/api/nodes/{id}/metrics", get(api::metrics))

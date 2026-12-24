@@ -86,6 +86,11 @@ def main():
         node = call("nodes", {"name": "Diagnostics QA"})["id"]
         key = str(node)
         path = f"nodes/{node}/diagnostics"
+        # Hold automatic checks until the test has configured its manual run.
+        initial = call("diagnostics/settings")["config"]
+        assert initial["nodes"][key]["media"] and initial["nodes"][key]["quality"]
+        initial["nodes"][key] = {}
+        call("diagnostics/settings", {"config": initial}, method="PUT")
         token = call(f"nodes/{node}/token")["token"]
         children.append(subprocess.Popen(
             [args.agent.resolve(), "--server", base], cwd=work,
@@ -100,8 +105,9 @@ def main():
         call("diagnostics/run", {"ids": [node]}, public=True, status=401)
         call(path, public=True, status=404)
         config = call("diagnostics/settings")["config"]
+        home = ["netflix", "youtube"]
+        call("themes/default/config", {"networkChecks": {"home": home}}, method="PUT", status=204)
         config.update(retries=0, timeout=10, concurrency=4, dns_check=True, smtp=True,
-                      home=["netflix", "youtube"],
                       nodes={key: {"media": True, "quality": True, "public_media": True}})
         config = call("diagnostics/settings", {"config": config}, method="PUT")["config"]
         queued = call("diagnostics/run", {"ids": [node]})
@@ -127,7 +133,7 @@ def main():
         assert "changes" not in public and "quality_at" not in public
         assert all("ip" not in f and "quality" not in f for f in public["families"].values())
         summary = call("diagnostics", public=True)["nodes"][key]
-        assert all(set(f["media"]) == set(config["home"]) for f in summary["families"].values())
+        assert all(set(f["media"]) == set(home) for f in summary["families"].values())
         config["nodes"][key].update(public_media=False, public_quality=True, public_history=True)
         call("diagnostics/settings", {"config": config}, method="PUT")
         public = call(path, public=True)
