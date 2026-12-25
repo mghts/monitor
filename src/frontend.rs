@@ -434,14 +434,6 @@ pub fn valid_short(short: &str) -> bool {
     !short.is_empty() && short.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
 }
 
-pub(crate) fn active_short(app: &App) -> Result<String> {
-    let short = app.db.lookup("theme")?.unwrap_or_default();
-    if !short.is_empty() && external_theme(&app.themes, &short).is_some() {
-        return Ok(short);
-    }
-    Ok("default".into())
-}
-
 fn external_theme(themes: &Path, short: &str) -> Option<PathBuf> {
     // The setting is empty until a theme is chosen, and names the default one.
     let short = if short.is_empty() { "default" } else { short };

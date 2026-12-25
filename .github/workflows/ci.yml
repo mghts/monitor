@@ -22,7 +22,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # Verify and unpack the bundled default theme before building.
+      # The default theme arrives as a published archive, verified against the
+      # hash in web-theme.pin. Run here rather than left to build.rs so the
+      # download happens on the runner: release builds go through cross, whose
+      # container does not necessarily carry curl.
       - run: ./scripts/theme.sh
 
       - uses: actions/setup-node@v7

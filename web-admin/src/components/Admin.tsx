@@ -1,9 +1,8 @@
-import { ArrowUpCircle, Bell, Database, Globe, Palette, Radio, Server, Settings, Shield } from "lucide-react"
+import { ArrowUpCircle, Bell, Database, Palette, Radio, Server, Settings, Shield } from "lucide-react"
 import { useEffect, useRef } from "react"
 
 import { behind, type Node, outdatedAgents } from "@/lib/api"
 import { Data } from "@/pages/Data"
-import { Diagnostics } from "@/pages/Diagnostics"
 import { Nodes } from "@/pages/Nodes"
 import { Notify } from "@/pages/Notify"
 import { Ping } from "@/pages/Ping"
@@ -17,7 +16,6 @@ import { Update, useVersions } from "@/pages/Update"
 const ADMIN_SECTIONS = [
   { path: "/admin/nodes", label: "节点", icon: Server },
   { path: "/admin/ping", label: "延迟", icon: Radio },
-  { path: "/admin/diagnostics", label: "网络检测", icon: Globe },
   { path: "/admin/notify", label: "通知", icon: Bell },
   { path: "/admin/data", label: "数据", icon: Database },
   { path: "/admin/themes", label: "主题", icon: Palette },
@@ -67,7 +65,7 @@ export function Admin({
     <div className="flex flex-col gap-6 md:flex-row">
       <nav ref={navRef} className="flex gap-1 overflow-x-auto md:w-44 md:shrink-0 md:flex-col md:overflow-visible">
         {ADMIN_SECTIONS.map(({ path: to, label, icon: Icon }) => {
-          const active = path === to || (to === "/admin/diagnostics" && path === "/admin/diagnostics/notifications")
+          const active = path === to
           return (
             <button
               key={to}
@@ -90,8 +88,6 @@ export function Admin({
       <div className="min-w-0 flex-1">
         {path === "/admin/ping" ? (
           <Ping nodes={nodes} />
-        ) : path === "/admin/diagnostics" || path === "/admin/diagnostics/notifications" ? (
-          <Diagnostics nodes={nodes} notifications={path.endsWith("/notifications")} />
         ) : path === "/admin/notify" ? (
           <Notify nodes={nodes} refresh={refresh} />
         ) : path === "/admin/data" ? (

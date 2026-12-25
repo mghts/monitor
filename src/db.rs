@@ -16,8 +16,6 @@ use tracing::{info, warn};
 use crate::recurring::Recurring;
 use crate::zone::Zone;
 
-mod diagnostics;
-
 /// The SQLite error code anywhere in `e`'s chain, to tell kinds of failure
 /// apart by.
 pub fn error_code(e: &anyhow::Error) -> Option<rusqlite::ErrorCode> {
@@ -262,7 +260,7 @@ CREATE TABLE IF NOT EXISTS session (
 /// cannot: `open` runs `SCHEMA` before migrating, and on an older file the
 /// column is not there yet. `an_upgraded_release_matches_a_fresh_database`
 /// holds every migration to these rules, starting from v1.0.0's schema.
-const SCHEMA_VERSION: i64 = 17;
+const SCHEMA_VERSION: i64 = 16;
 
 /// Adds a column older databases lack. A duplicate column indicates the
 /// migration has already run; every other error must propagate.
@@ -520,15 +518,13 @@ fn migrate(conn: &Connection, from: i64) -> Result<()> {
     if from < 16 {
         migrate_to_16(&tx)?;
     }
-    // Fresh files skip older migrations. Idempotent for restores and rollback.
-    tx.execute_batch(diagnostics::SCHEMA)?;
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     tx.commit()?;
     Ok(())
 }
 
 /// Every table this build keeps.
-const TABLES: [&str; 12] = [
+const TABLES: [&str; 10] = [
     "setting",
     "node",
     "traffic",
@@ -539,13 +535,11 @@ const TABLES: [&str; 12] = [
     "session",
     "metric_hour",
     "ping_hour",
-    "diagnostic",
-    "diagnostic_change",
 ];
 
-/// Tables added after the first release. A backup taken before it lacks them and is
+/// The tables `migrate_to_11` adds. A backup taken before it lacks them and is
 /// still a backup this build restores.
-const ADDED_TABLES: [&str; 4] = ["metric_hour", "ping_hour", "diagnostic", "diagnostic_change"];
+const HOURLY_TABLES: [&str; 2] = ["metric_hour", "ping_hour"];
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Registration {
@@ -1143,9 +1137,6 @@ impl Db {
 
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         migrate(&conn, if fresh { SCHEMA_VERSION } else { version })?;
-        let tx = conn.unchecked_transaction()?;
-        diagnostics::migrate_display(&tx)?;
-        tx.commit()?;
         // A file from a release that kept no high marks gets them now, from its
         // rows. Otherwise deleting the newest node or probe before the next one
         // is created would lose its id, and `next_id` would issue it again.
@@ -1503,7 +1494,6 @@ impl Db {
             "INSERT INTO ping_node (task_id, node_id) SELECT id, ?1 FROM ping_task WHERE auto_join",
             [id],
         )?;
-        diagnostics::join(&tx, id)?;
         tx.commit()?;
         Ok(id)
     }
@@ -2959,9 +2949,9 @@ impl Db {
         if plotted > 0 {
             refuse!("文件里有视图或触发器，不是 hub 导出的备份");
         }
-        // The added tables are created by the migration below; their columns are
+        // The hourly tables are created by the migration below; their columns are
         // compared with the rest once it has run.
-        for table in TABLES.iter().filter(|t| !ADDED_TABLES.contains(t)) {
+        for table in TABLES.iter().filter(|t| !HOURLY_TABLES.contains(t)) {
             let found: i64 = candidate.query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
                 [table],
@@ -3014,7 +3004,6 @@ impl Db {
         // on the live connection afterwards would revive old credentials until
         // the next write, possibly permanently if that write failed.
         let tx = candidate.transaction()?;
-        diagnostics::migrate_display(&tx)?;
         tx.execute("DELETE FROM session", [])?;
         put_setting(&tx, "origin_cdn_only", "off")?;
         put_setting(&tx, "register_key", "")?;
@@ -5079,7 +5068,7 @@ mod tests {
         // One row per table, plus the id high marks `open` records.
         assert_eq!(
             upgraded.len(),
-            TABLES.len() - ADDED_TABLES.len() + ID_TABLES.len(),
+            TABLES.len() - HOURLY_TABLES.len() + ID_TABLES.len(),
             "every row survives: {upgraded:#?}"
         );
 

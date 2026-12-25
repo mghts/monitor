@@ -83,7 +83,6 @@ impl Arrival {
 pub struct Agent {
     /// Distinguishes one session on a node from the next; see [`release`].
     pub session: u64,
-    pub diagnostics: crate::diagnostics::Lane,
     /// Asks the session to resend the node's probe list; see [`push_ping_tasks`].
     /// Closed, it ends the session.
     pub tx: mpsc::Sender<()>,
@@ -122,7 +121,6 @@ impl Agent {
     pub fn new(session: u64, tx: mpsc::Sender<()>) -> Self {
         Self {
             session,
-            diagnostics: Default::default(),
             tx,
             metrics: None,
             last_seen: 0,
@@ -432,9 +430,6 @@ fn spaced(last: &mut Option<Instant>, tick: Instant, spacing: Duration) -> bool 
 /// handshakes if it is ever observed; reissuing the token ends it meanwhile.
 #[derive(Debug, Default)]
 struct Session {
-    supports_diagnostics: bool,
-    smtp_matrix: bool,
-    diagnostic_result: Option<serde_json::Value>,
     last_hello: Option<Instant>,
     /// The latest hello that arrived within [`HELLO_SPACING`] of the last one
     /// written; see there.
@@ -636,8 +631,6 @@ async fn serve(app: Shared, node_id: i64, token: &str, ip: String, mut socket: W
     info!("node {node_id} connected from {ip}");
 
     let mut session = Session::default();
-    let (diag_tx, mut diag_rx) = mpsc::channel::<String>(1);
-    let mut advertised = false;
     // Every exit, an error included, passes through `release` and `close` below.
     // One returning past them would leave the node listed online with its
     // metrics frozen until the agent reconnected, and never if it does not.
@@ -660,7 +653,6 @@ async fn serve(app: Shared, node_id: i64, token: &str, ip: String, mut socket: W
 
         loop {
             tokio::select! {
-                Some(frame) = diag_rx.recv() => send(&mut socket, Message::Text(frame.into())).await?,
                 resend = rx.recv() => match resend {
                     Some(()) => send_tasks(&app, node_id, &mut socket, &mut tasks_failing).await?,
                     None => break Ok(()),
@@ -708,13 +700,6 @@ async fn serve(app: Shared, node_id: i64, token: &str, ip: String, mut socket: W
                             }
                             Ok(None) => {}
                             Err(e) => session.complain(node_id, format_args!("unusable message: {e:#}")),
-                        }
-                        if session.supports_diagnostics && !advertised {
-                            crate::diagnostics::attach(&app, node_id, tag, diag_tx.clone(), session.smtp_matrix);
-                            advertised = true;
-                        }
-                        if let Some(value) = session.diagnostic_result.take() {
-                            crate::diagnostics::receive(&app, node_id, tag, value);
                         }
                     }
                     Some(Ok(Message::Close(_))) | None => break Ok(()),
@@ -857,8 +842,6 @@ fn dispatch(
         "hello" => {
             session.held_hello = None;
             let facts = value()?;
-            session.supports_diagnostics |= facts["diagnostics"] == 1;
-            session.smtp_matrix = facts["smtp_matrix"] == true;
             return blocking(|| save_facts(app, node_id, ip, &facts));
         }
         // Dropped quietly: two reports the network bunched are how an honest
@@ -870,9 +853,6 @@ fn dispatch(
             if let Some(parsed) = parsed {
                 report(app, node_id, parsed?, arrival)?;
             }
-        }
-        "diagnostics.result" if session.supports_diagnostics => {
-            session.diagnostic_result = Some(value()?);
         }
         "ping.result" if !session.admit_result(arrival.tick) => session.complain(
             node_id,

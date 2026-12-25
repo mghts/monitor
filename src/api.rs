@@ -2480,7 +2480,7 @@ pub async fn delete_theme(_: Admin, State(app): State<Shared>, Path(short): Path
 /// Where a theme's saved settings live. Keyed by `short` in the database rather
 /// than stored beside the theme, so updating, reinstalling or deleting the
 /// theme leaves them in place, and a backup carries them.
-pub(crate) fn theme_config_key(short: &str) -> String {
+fn theme_config_key(short: &str) -> String {
     format!("theme_config:{short}")
 }
 
@@ -2537,9 +2537,6 @@ pub async fn save_theme_config(
     if !crate::frontend::valid_short(&short) || !crate::frontend::selectable(&app, &short) {
         return bad("主题没有安装");
     }
-    if values.get("networkChecks").is_some_and(|v| !crate::diagnostics::valid_display(v)) {
-        return bad("请检查主题网络检测的展示选项与平台列表");
-    }
     match app.db.set(&theme_config_key(&short), &Value::Object(values).to_string()) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => fail(e),
@@ -2554,7 +2551,7 @@ pub async fn themes(_: Admin, State(app): State<Shared>) -> Response {
             for theme in &mut themes {
                 theme.preview = crate::frontend::preview(&app.themes, &theme.short).is_some();
             }
-            Json(json!({"themes": themes, "diagnostic_sites":crate::diagnostics::SITES})).into_response()
+            Json(json!({"themes": themes})).into_response()
         }
         Err(e) => fail(e),
     }

@@ -1,7 +1,7 @@
 //! Puts the pinned default theme where `rust-embed` will find it, and in a
 //! release build compresses the frontends' hashed assets ahead of time.
 //!
-//! The hub embeds a built theme, which `scripts/theme.sh` verifies and unpacks. Running it
+//! The hub embeds a built theme, which `scripts/theme.sh` fetches. Running it
 //! here lets a plain `cargo build` proceed without a setup step, taking its
 //! input from `web-theme.pin` rather than a hand-maintained directory.
 
@@ -13,10 +13,9 @@ use std::{env, fs};
 
 fn main() {
     // Cargo reruns this only when one of these changes. The stamp is listed as
-    // well, so deleting `target/theme` triggers a fresh unpack rather than a later
+    // well, so deleting `target/theme` triggers a refetch rather than a later
     // failure inside rust-embed.
     println!("cargo:rerun-if-changed=web-theme.pin");
-    println!("cargo:rerun-if-changed=web-theme.tar.gz");
     println!("cargo:rerun-if-changed=target/theme/.pin");
     println!("cargo:rerun-if-changed=scripts/theme.sh");
 

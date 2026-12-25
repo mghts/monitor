@@ -39,7 +39,10 @@ jobs:
           V=v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
           [ "$GITHUB_REF_NAME" = "$V" ] || { echo "::error::tag $GITHUB_REF_NAME, Cargo.toml $V"; exit 1; }
 
-      # Verify and unpack the bundled default theme before building.
+      # The default theme arrives as a published archive, verified against the
+      # hash in web-theme.pin. Run on the runner rather than left to build.rs,
+      # because the cross container below does not necessarily carry curl; it
+      # finds the theme already unpacked.
       - run: ./scripts/theme.sh
 
       - uses: actions/setup-node@v7
