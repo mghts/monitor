@@ -45,18 +45,117 @@ fn fields(data: &Value, paths: &[(&str, &str)]) -> Value {
     out
 }
 
-fn dnsbl(data: &Value) -> Value {
-    match data["Status"].as_i64() {
-        Some(3) => json!({"status":"clear","source":"SpamCop"}),
-        Some(0)
-            if data["Answer"]
-                .as_array()
-                .is_some_and(|a| a.iter().any(|r| r["type"] == 1 && r["data"] == "127.0.0.2")) =>
-        {
-            json!({"status":"listed","source":"SpamCop"})
-        }
-        _ => unavailable("dns_error"),
+// IPv4 address lists with a 127.0.0.2 positive response. Check both
+// control addresses before trusting a resolver for a zone (RFC 5782).
+const LISTS: [&str; 8] = [
+    "bl.spamcop.net",
+    "psbl.surriel.com",
+    "dnsbl-1.uceprotect.net",
+    "truncate.gbudb.net",
+    "bl.blocklist.de",
+    "bl.0spam.org",
+    "bl.nordspam.com",
+    "all.s5h.net",
+];
+const RESOLVERS: [&str; 2] = ["https://dns.google/resolve", "https://cloudflare-dns.com/dns-query"];
+type Health = Mutex<Option<(Instant, bool)>>;
+static HEALTH: [[Health; 2]; LISTS.len()] = [const { [const { Mutex::const_new(None) }; 2] }; LISTS.len()];
+static DNS_SLOTS: Semaphore = Semaphore::const_new(12);
+
+fn dnsbl(data: &Value, name: &str) -> Option<bool> {
+    if data["TC"] == true {
+        return None;
     }
+    let matches_name = |row: &Value| {
+        row["type"] == 1
+            && row["name"].as_str().is_some_and(|s| s.trim_end_matches('.').eq_ignore_ascii_case(name))
+    };
+    if !matches_name(&data["Question"][0]) {
+        return None;
+    }
+    match data["Status"].as_i64()? {
+        3 if data["Answer"].is_null() || data["Answer"].as_array().is_some_and(Vec::is_empty) => Some(false),
+        0 => {
+            let rows = data["Answer"].as_array()?;
+            (!rows.is_empty() && rows.iter().all(|r| matches_name(r) && r["data"] == "127.0.0.2"))
+                .then_some(true)
+        }
+        _ => None,
+    }
+}
+
+async fn resolve(client: &Client, endpoint: &str, name: String) -> Option<bool> {
+    let _slot = DNS_SLOTS.acquire().await.ok()?;
+    let req = client
+        .get(endpoint)
+        .header("accept", "application/dns-json")
+        .query(&[("name", name.as_str()), ("type", "A")])
+        .timeout(Duration::from_secs(4));
+    dnsbl(&get(req).await?, &name)
+}
+
+async fn listed(client: &Client, index: usize, reverse: &str) -> Option<bool> {
+    let zone = LISTS[index];
+    for (i, endpoint) in RESOLVERS.iter().enumerate() {
+        let healthy = {
+            let mut state = HEALTH[index][i].lock().await;
+            match *state {
+                Some((at, ok)) if at.elapsed() < Duration::from_secs(if ok { 3600 } else { 300 }) => ok,
+                _ => {
+                    let (positive, negative) = tokio::join!(
+                        resolve(client, endpoint, format!("2.0.0.127.{zone}")),
+                        resolve(client, endpoint, format!("1.0.0.127.{zone}"))
+                    );
+                    let ok = positive == Some(true) && negative == Some(false);
+                    *state = Some((Instant::now(), ok));
+                    ok
+                }
+            }
+        };
+        if healthy {
+            if let Some(hit) = resolve(client, endpoint, format!("{reverse}.{zone}")).await {
+                return Some(hit);
+            }
+        }
+    }
+    None
+}
+
+fn aggregate(rows: BTreeMap<&str, Option<bool>>) -> Value {
+    let hits = rows.values().filter(|v| **v == Some(true)).count();
+    let checked = rows.values().flatten().count();
+    let status = if hits > 0 {
+        "listed"
+    } else if checked == LISTS.len() {
+        "clear"
+    } else {
+        "unknown"
+    };
+    let mut out = json!({"status":status,"sources":rows,"checked":checked,"hits":hits});
+    if status == "unknown" {
+        out["reason"] = "dns_error".into();
+    }
+    out
+}
+
+async fn blacklist_lookup(client: &Client, ip: std::net::Ipv4Addr) -> Value {
+    let [a, b, c, d] = ip.octets();
+    let reverse = format!("{d}.{c}.{b}.{a}");
+    let mut work = tokio::task::JoinSet::new();
+    let mut rows = BTreeMap::new();
+    for (index, zone) in LISTS.iter().enumerate() {
+        rows.insert(*zone, None);
+        let client = client.clone();
+        let reverse = reverse.clone();
+        work.spawn(async move { (index, listed(&client, index, &reverse).await) });
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(20), async {
+        while let Some(Ok((index, hit))) = work.join_next().await {
+            rows.insert(LISTS[index], hit);
+        }
+    })
+    .await;
+    aggregate(rows)
 }
 
 async fn query(app: &App, cfg: &Config, ip: IpAddr) -> Results {
@@ -153,22 +252,7 @@ async fn query(app: &App, cfg: &Config, ip: IpAddr) -> Results {
             return None;
         }
         let IpAddr::V4(v4) = ip else { return Some(unavailable("ipv6_unsupported")) };
-        let [a, b, c, d] = v4.octets();
-        let name = format!("{d}.{c}.{b}.{a}.bl.spamcop.net");
-        for endpoint in ["https://dns.google/resolve", "https://cloudflare-dns.com/dns-query"] {
-            let req = client
-                .get(endpoint)
-                .header("accept", "application/dns-json")
-                .query(&[("name", name.as_str()), ("type", "A")])
-                .timeout(Duration::from_secs(4));
-            if let Some(data) = get(req).await {
-                let result = dnsbl(&data);
-                if result["status"] != "unknown" {
-                    return Some(result);
-                }
-            }
-        }
-        Some(unavailable("dns_error"))
+        Some(blacklist_lookup(&client, v4).await)
     };
     // When only the blacklist is selected, do not poll the other HTTP futures.
     let bl = if cfg.extra_sources {
@@ -217,12 +301,27 @@ mod tests {
     use super::*;
     #[test]
     fn only_positive_dnsbl_answers_count() {
-        assert_eq!(dnsbl(&json!({"Status":2}))["status"], "unknown");
-        assert_eq!(dnsbl(&json!({"Status":3}))["status"], "clear");
-        assert_eq!(dnsbl(&json!({"Status":0,"Answer":[{"type":1,"data":"127.0.0.2"}]}))["status"], "listed");
-        assert_eq!(
-            dnsbl(&json!({"Status":0,"Answer":[{"type":1,"data":"127.255.255.254"}]}))["status"],
-            "unknown"
-        );
+        let mut d = json!({"Status":3,"Question":[{"name":"example.org.","type":1}]});
+        assert_eq!(dnsbl(&d, "example.org"), Some(false));
+        d["Status"] = 0.into();
+        d["Answer"] = json!([{"name":"example.org","type":1,"data":"127.0.0.2"}]);
+        assert_eq!(dnsbl(&d, "example.org"), Some(true));
+        assert_eq!(dnsbl(&d, "other.org"), None);
+        d["Answer"][0]["data"] = "127.255.255.254".into();
+        assert_eq!(dnsbl(&d, "example.org"), None);
+        d["Status"] = 2.into();
+        assert_eq!(dnsbl(&d, "example.org"), None);
+    }
+    #[test]
+    fn incomplete_lists_are_not_clear() {
+        let mut rows: BTreeMap<_, _> = LISTS.into_iter().map(|zone| (zone, Some(false))).collect();
+        assert_eq!(aggregate(rows.clone())["status"], "clear");
+        rows.insert(LISTS[1], None);
+        assert_eq!(aggregate(rows.clone())["status"], "unknown");
+        rows.insert(LISTS[2], Some(true));
+        let result = aggregate(rows);
+        assert_eq!(result["status"], "listed");
+        assert_eq!(result["checked"], 7);
+        assert_eq!(result["hits"], 1);
     }
 }

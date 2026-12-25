@@ -59,8 +59,21 @@ export type Config = {
 export type Settings = { config: Config; sites: [string, string][]; keys: Record<string, boolean> }
 
 type Area = Record<string, boolean>
-type Evidence = { status: string; areas?: Area; [key: string]: string | number | boolean | Area | undefined }
-export type Sample = { dns?: "consistent" | "local_override" | null; at: number; result: Evidence | null; error: string | null; confirming: boolean }
+type Evidence = {
+  status: string
+  areas?: Area
+  providers?: Record<string, string>
+  sources?: Record<string, boolean | null>
+  [field: string]: unknown
+}
+export type Sample = {
+  attempt?: { at: number; result: Evidence }
+  dns?: "consistent" | "local_override" | null
+  at: number
+  result: Evidence | null
+  error: string | null
+  confirming: boolean
+}
 type Family = { media?: Record<string, Sample>; quality?: Record<string, Sample>; ip?: string | null }
 type Snapshot = { families: Record<number, Family>; media_at?: number; quality_at?: number }
 export type Overview = {
@@ -104,7 +117,7 @@ export function move(items: string[], from: number, to: number) {
 }
 
 export const sources: Record<string, string> = {
-  ipwho: "ipwho.is", ipapi: "ipapi.is", abuseipdb: "AbuseIPDB", smtp: "TCP 25 出站", blacklist: "SpamCop 黑名单",
+  ipwho: "ipwho.is", ipapi: "ipapi.is", abuseipdb: "AbuseIPDB", smtp: "TCP 25 出站", blacklist: "IP 黑名单",
 }
 
 const statuses: Record<string, string> = {
@@ -112,6 +125,64 @@ const statuses: Record<string, string> = {
   connected: "已连通", unreachable: "未连通", timeout: "连接超时", clear: "未命中", listed: "已命中", observed: "",
 }
 const areas: Record<string, string> = { CN: "大陆", HKMOTW: "港澳台", TW: "台湾" }
+const mail: Record<string, string> = { gmail: "Gmail", outlook: "Outlook", yahoo: "Yahoo", qq: "QQ", "163": "163" }
+const zones: Record<string, string> = {
+  "bl.spamcop.net": "SpamCop", "psbl.surriel.com": "PSBL", "dnsbl-1.uceprotect.net": "UCEPROTECT L1",
+  "truncate.gbudb.net": "GBUdb", "bl.blocklist.de": "Blocklist.de", "bl.0spam.org": "0spam",
+  "bl.nordspam.com": "NordSpam", "all.s5h.net": "S5H",
+}
+const connection: Record<string, string> = {
+  connected: "已连通", unreachable: "未连通", timeout: "连接超时", unknown: "无法判断",
+}
+
+export function qualityRows(v?: Evidence | null): [string, string][] {
+  if (v?.sources) {
+    const sources = v.sources
+    return Object.entries(zones).filter(([key]) => Object.hasOwn(sources, key)).map(([key, name]) =>
+      [name, sources[key] === true ? "已命中" : sources[key] === false ? "未命中" : "查询失败"])
+  }
+  if (v?.providers) {
+    const providers = v.providers
+    return Object.entries(mail).filter(([key]) => Object.hasOwn(providers, key)).map(([key, name]) => {
+      const state = providers[key]
+      return [name, Object.hasOwn(connection, state) ? connection[state] : "无法判断"]
+    })
+  }
+  return []
+}
+
+export function qualityChanges(before: Evidence, after: Evidence) {
+  const previous = new Map(qualityRows(before))
+  return qualityRows(after).flatMap(([name, state]) => {
+    const old = previous.get(name)
+    return old && old !== state ? [name + " " + old + " → " + state] : []
+  })
+}
+
+function summary(v: Evidence) {
+  if (v.sources) {
+    const results = Object.values(v.sources)
+    const checked = results.filter(x => typeof x === "boolean").length
+    const hits = results.filter(x => x === true).length
+    const missing = results.length - checked
+    return (hits ? "命中 " + hits + " 项" : missing ? "无法判断" : "未命中") +
+      " · 已查 " + checked + "/" + results.length
+  }
+  if (v.providers) {
+    const states = Object.values(v.providers)
+    const connected = states.filter(s => s === "connected").length
+    const label = connected ? "已连通" : v.status === "unreachable" ? "未连通" : "无法判断"
+    return label + " · " + connected + "/" + states.length
+  }
+  return ""
+}
+
+function failure(reason: string) {
+  const inconclusive = ["denied", "challenge", "redirect", "no_signal", "rate_limited", "not_found", "unknown", "ipv6_unsupported"]
+  const label = inconclusive.includes(reason) ? "无法判断" : "检测异常"
+  return label + " · " + (Object.hasOwn(errors, reason) ? errors[reason] : "原因未知")
+}
+
 const fields: Record<string, string> = {
   country: "国家或地区", city: "城市", region: "地区", asn: "ASN", asn_country: "ASN 注册地",
   organization: "组织", isp: "运营商", company_type: "机构类型", usage: "用途", asn_name: "ASN 组织",
@@ -124,11 +195,14 @@ const errors: Record<string, string> = {
   no_route: "协议不可用或无路由", tls: "TLS 校验或握手失败", refused: "连接被拒绝",
   network: "网络异常", rate_limited: "请求受限", server: "服务异常", redirect: "重定向无法确认",
   denied: "请求被拒绝", not_found: "页面不存在", http: "HTTP 异常", challenge: "触发验证",
-  too_large: "响应过大", no_signal: "缺少判定依据", timeout: "请求超时", unknown: "未知",
+  too_large: "响应过大", no_signal: "缺少判定依据", timeout: "请求超时", unknown: "未获得结果",
 }
 
-export function describe(v: Evidence, quality = false) {
+export function describe(v: Evidence, quality = false, site = "") {
+  const counts = summary(v)
+  if (counts) return counts
   const parts = [statuses[v.status] ?? "未知"]
+  if (v.status === "restricted" && ["disney", "prime", "claude", "tvb", "youtube"].includes(site)) parts[0] = "地区受限"
   if (quality) {
     for (const [key, label] of Object.entries(fields)) {
       const value = v[key]
@@ -144,10 +218,13 @@ export function describe(v: Evidence, quality = false) {
   return parts.filter(Boolean).join(" · ") || "未知"
 }
 
-export function sampleText(s: Sample | undefined, quality = false) {
+export function sampleText(s: Sample | undefined, quality = false, site = "") {
   if (!s) return "—"
-  const signal = s.result && describe(s.result, quality)
-  if (s.error) return (errors[s.error] ?? "未知") + (signal ? " · 上次 " + signal : "")
+  const signal = s.result && describe(s.result, quality, site)
+  if (s.error) {
+    const current = s.attempt && summary(s.attempt.result)
+    return (current ? current + " · " + (errors[s.error] ?? "未知") : failure(s.error)) + (signal ? " · 上次 " + signal : "")
+  }
   const dns = s.dns === "consistent" ? " · 解析一致" : s.dns === "local_override" ? " · 疑似本地分流" : ""
   return (signal ?? "未知") + (s.confirming ? " · 待复检" : dns)
 }

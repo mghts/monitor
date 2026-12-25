@@ -274,16 +274,25 @@ for (const start of [twins, [...twins].reverse()]) {
 // Diagnostics use the same protocol and time limits as the hub. Zero and false
 // are real source results, and an errored sample can still have a previous value.
 {
-  const { changePolicies, disabledPolicy, describe, move, sampleText, toggle, validate } = await import("./diagnostics.ts")
+  const { changePolicies, disabledPolicy, describe, move, qualityChanges, qualityRows, sampleText, toggle, validate } = await import("./diagnostics.ts")
   const order = ["netflix", "youtube", "prime"]
   assert.deepEqual(move(order, 2, 0), ["prime", "netflix", "youtube"])
   assert.deepEqual(move(order, -1, 0), order)
   assert.deepEqual(toggle(order, "youtube"), ["netflix", "prime"])
   assert.deepEqual(order, ["netflix", "youtube", "prime"])
   assert.equal(describe({ status: "observed", score: 0, vpn: false }, true), "滥用置信分 0 · VPN 否")
+  assert.equal(describe({ status: "restricted" }, false, "prime"), "地区受限")
+  assert.deepEqual(qualityChanges(
+    { status: "connected", providers: { gmail: "timeout", qq: "connected" } },
+    { status: "connected", providers: { gmail: "connected", qq: "timeout" } },
+  ), ["Gmail 连接超时 → 已连通", "QQ 已连通 → 连接超时"])
+  const incomplete = { status: "unknown", sources: { "bl.spamcop.net": false, "all.s5h.net": null } }
+  assert.equal(sampleText({ at: 0, result: null, error: "dns_error", confirming: false, attempt: { at: 1, result: incomplete } }), "无法判断 · 已查 1/2 · DNS 查询失败")
+  assert.deepEqual(qualityRows(incomplete), [["SpamCop", "未命中"], ["S5H", "查询失败"]])
+  assert.equal(describe({ status: "connected", providers: { gmail: "timeout", qq: "connected" } }), "已连通 · 1/2")
   assert.equal(describe({ status: "reachable" }), "网页可达")
-  assert.equal(sampleText({ at: 1, confirming: false, error: "timeout", result: { status: "available" } }), "请求超时 · 上次 可用")
-  assert.equal(sampleText({ at: 0, confirming: false, error: "dns_error", result: null }), "DNS 查询失败")
+  assert.equal(sampleText({ at: 1, confirming: false, error: "timeout", result: { status: "available" } }), "检测异常 · 请求超时 · 上次 可用")
+  assert.equal(sampleText({ at: 0, confirming: false, error: "dns_error", result: null }), "检测异常 · DNS 查询失败")
   const cfg = {
     revision: 0, media_hours: 12, quality_hours: 24, history_days: 90, timeout: 10, concurrency: 3, retries: 2,
     sites: order, alerts: [], families: [4], new_nodes: { media: true, quality: true },

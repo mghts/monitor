@@ -153,9 +153,9 @@ function Quality({ config, patch, stored, keys, change }: Edit & {
       <Card className="gap-5 p-5">
         <h3 className="text-sm font-medium">检测项目</h3>
         <p className="text-xs text-muted-foreground">启用 IP 质量后，Agent 通过 ipify 获取公网出口，失败时尝试 icanhazip.com。</p>
-        <SwitchRow label="IP 黑名单" hint="通过 Google Public DNS 查询 SpamCop，失败时改用 Cloudflare。仅检测 IPv4。"
+        <SwitchRow label="IP 黑名单" hint="查询 8 个 IPv4 黑名单。全部查询成功且均未命中才显示未命中。"
           checked={config.blacklist} onChange={(blacklist) => patch({ blacklist })} />
-        <SwitchRow label="TCP 25 端口出站" hint="Agent 尝试与 Gmail 收件服务器建立 TCP 连接，不发送邮件。未连通可能是超时或远端不可用。"
+        <SwitchRow label="TCP 25 端口出站" hint="分别连接 Gmail、Outlook、Yahoo、QQ、163 收件服务器，不发送邮件。旧版 Agent 仅检测 Gmail。"
           checked={config.smtp} onChange={(smtp) => patch({ smtp })} />
         <SwitchRow label="额外 IP 数据源" hint="默认关闭。开启后，Hub 会向 ipwho.is 和 ipapi.is 提交出口 IP 查询归属和风险。配置密钥后还会查询 AbuseIPDB。"
           checked={!!config.extra_sources} onChange={(extra_sources) => patch({ extra_sources })} />

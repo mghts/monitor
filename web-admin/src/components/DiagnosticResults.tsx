@@ -9,7 +9,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Input } from "@/components/ui/input"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { api, type Node } from "@/lib/api"
-import { dateTime, describe, sampleText, sources, type Overview, type Report, type Sample, type Settings } from "@/lib/diagnostics"
+import { dateTime, describe, qualityChanges, qualityRows, sampleText, sources, type Overview, type Report, type Sample, type Settings } from "@/lib/diagnostics"
 
 const stateLabels = { legacy: "需更新 Agent", running: "检测中", queued: "已排队", ready: "就绪", offline: "离线" }
 
@@ -41,13 +41,31 @@ function useResults<T>(path: string, poll: boolean) {
   return { data, error, refresh: () => setVersion((n) => n + 1) }
 }
 
-function Result({ sample, quality }: { sample?: Sample; quality?: boolean }) {
+function Result({ sample, quality, site }: { sample?: Sample; quality?: boolean; site?: string }) {
   const state = sample?.result?.status
   const color = sample?.error || sample?.confirming || state === "partial" ? "text-near"
     : state === "restricted" || state === "listed" || state === "unreachable" ? "text-destructive"
     : state === "connected" || state === "available" || state === "clear" ? "text-emerald-700 dark:text-emerald-400"
     : !sample ? "text-muted-foreground" : ""
-  return <span className={color} title={dateTime(sample?.at)}>{sampleText(sample, quality)}</span>
+  return <span className={color} title={dateTime(sample?.attempt?.at ?? sample?.at)}>{sampleText(sample, quality, site)}</span>
+}
+
+function Breakdown({ sample }: { sample: Sample }) {
+  const rows = qualityRows(sample.attempt?.result ?? (sample.error ? null : sample.result))
+  if (!rows.length) return null
+  return (
+    <dl className="mt-2 grid grid-cols-1 gap-x-6 gap-y-1 rounded-md bg-muted/50 px-3 py-2 text-xs sm:col-span-full sm:grid-cols-2">
+      {rows.map(([name, state]) => (
+        <div key={name} className="flex items-center justify-between gap-2 py-1">
+          <dt>{name}</dt>
+          <dd className={state === "已命中" || state === "未连通" ? "text-destructive"
+            : state === "已连通" || state === "未命中" ? "text-emerald-700 dark:text-emerald-400" : "text-near"}>
+            {state}
+          </dd>
+        </div>
+      ))}
+    </dl>
+  )
 }
 
 function Details({ node, settings, close }: { node: Node; settings: Settings; close: () => void }) {
@@ -78,8 +96,9 @@ function Details({ node, settings, close }: { node: Node; settings: Settings; cl
                   {names[c.key] ?? c.key} · IPv{c.family}
                   <span className="text-xs font-normal text-muted-foreground">{dateTime(c.ts)}</span>
                 </p>
-                <p className="break-words text-muted-foreground">原值　{describe(c.before, c.kind === "quality")}</p>
-                <p className="break-words">现值　{describe(c.after, c.kind === "quality")}</p>
+                <p className="break-words text-muted-foreground">原值　{describe(c.before, c.kind === "quality", c.key)}</p>
+                {c.kind === "quality" && qualityChanges(c.before, c.after).map(line => <p key={line} className="text-xs">{line}</p>)}
+                <p className="break-words">现值　{describe(c.after, c.kind === "quality", c.key)}</p>
               </div>
             ))}
             <p className="pt-3 text-xs text-muted-foreground">仅保留发生变化的结果，最多显示最近 200 条。</p>
@@ -101,8 +120,9 @@ function Details({ node, settings, close }: { node: Node; settings: Settings; cl
                       {Object.entries(row?.[kind] ?? {}).map(([k, sample]) => (
                         <div key={k} className="grid items-baseline gap-1 px-3 py-2.5 sm:grid-cols-[10rem_1fr_9rem]">
                           <span className="font-medium">{names[k] ?? k}</span>
-                          <div className="wrap-anywhere"><Result sample={sample} quality={kind === "quality"} /></div>
-                          <span className="text-xs text-muted-foreground sm:text-right">{dateTime(sample.at)}</span>
+                          <div className="wrap-anywhere"><Result site={k} sample={sample} quality={kind === "quality"} /></div>
+                          <span className="text-xs text-muted-foreground sm:text-right">{sample.error && !sample.attempt && sample.at > 0 && "上次有效 · "}{dateTime(sample.attempt?.at ?? sample.at)}</span>
+                          {kind === "quality" && <Breakdown sample={sample} />}
                         </div>
                       ))}
                     </div>
@@ -158,7 +178,7 @@ export function DiagnosticResults({ nodes, settings, configure }: {
       <div className="flex flex-wrap items-center justify-between gap-3 px-4">
         <div>
           <h3 className="text-sm font-medium">已启用 {count} / {nodes.length} 台</h3>
-          <p className="mt-1 text-xs text-muted-foreground">每 10 秒刷新。点击节点名称查看 IP 质量与变化记录。</p>
+          <p className="mt-1 text-xs text-muted-foreground">每 10 秒刷新。点击节点名称查看黑名单、TCP 25 明细和变化记录。</p>
         </div>
         <div className="flex flex-wrap gap-2">
           <Button size="sm" variant="outline" onClick={refresh}><RefreshCw /> 刷新</Button>
@@ -212,12 +232,12 @@ export function DiagnosticResults({ nodes, settings, configure }: {
                 <TableCell><Button size="xs" variant="outline" disabled={busy || !ready(n.id)} onClick={() => run([n.id])}>立即检测</Button></TableCell>
                 {cfg.blacklist && <TableCell><Result sample={family?.quality?.blacklist} /></TableCell>}
                 {cfg.smtp && <TableCell><Result sample={family?.quality?.smtp} /></TableCell>}
-                {sites.map(([k]) => <TableCell key={k}><Result sample={family?.media?.[k]} /></TableCell>)}
+                {sites.map(([k]) => <TableCell key={k}><Result site={k} sample={family?.media?.[k]} /></TableCell>)}
               </TableRow>
             )
           })}</TableBody>
         </Table>
-      ) : <p className="px-5 py-10 text-center text-sm text-muted-foreground">{!nodes.length ? "请先添加节点" : count ? "没有匹配的节点" : "网络检测默认关闭。请先在节点设置中启用流媒体或 IP 质量检测。"}</p>}
+      ) : <p className="px-5 py-10 text-center text-sm text-muted-foreground">{!nodes.length ? "请先添加节点" : count ? "没有匹配的节点" : "请先在节点设置中启用流媒体或 IP 质量检测。"}</p>}
       {active && <Details key={active.id} node={active} settings={settings} close={() => setDetail(undefined)} />}
     </Card>
   )

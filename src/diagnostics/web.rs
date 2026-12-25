@@ -161,6 +161,9 @@ impl Access<'_> {
                         continue;
                     }
                     row[kind][key] = json!({"at":sample.at,"result":sample.value,"error":sample.error,"confirming":sample.pending.is_some()});
+                    if let Some(attempt) = &sample.attempt {
+                        row[kind][key]["attempt"] = attempt.clone();
+                    }
                     if self.cfg.dns_check
                         && self.display.show_dns
                         && kind == "media"

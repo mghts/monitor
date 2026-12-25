@@ -433,6 +433,7 @@ fn spaced(last: &mut Option<Instant>, tick: Instant, spacing: Duration) -> bool 
 #[derive(Debug, Default)]
 struct Session {
     supports_diagnostics: bool,
+    smtp_matrix: bool,
     diagnostic_result: Option<serde_json::Value>,
     last_hello: Option<Instant>,
     /// The latest hello that arrived within [`HELLO_SPACING`] of the last one
@@ -709,7 +710,7 @@ async fn serve(app: Shared, node_id: i64, token: &str, ip: String, mut socket: W
                             Err(e) => session.complain(node_id, format_args!("unusable message: {e:#}")),
                         }
                         if session.supports_diagnostics && !advertised {
-                            crate::diagnostics::attach(&app, node_id, tag, diag_tx.clone());
+                            crate::diagnostics::attach(&app, node_id, tag, diag_tx.clone(), session.smtp_matrix);
                             advertised = true;
                         }
                         if let Some(value) = session.diagnostic_result.take() {
@@ -857,6 +858,7 @@ fn dispatch(
             session.held_hello = None;
             let facts = value()?;
             session.supports_diagnostics |= facts["diagnostics"] == 1;
+            session.smtp_matrix = facts["smtp_matrix"] == true;
             return blocking(|| save_facts(app, node_id, ip, &facts));
         }
         // Dropped quietly: two reports the network bunched are how an honest

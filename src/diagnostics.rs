@@ -167,6 +167,8 @@ struct Reading {
     at: i64,
     value: Value,
     error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    attempt: Option<Value>,
     // DNS is independent evidence. A missing or rotating CDN address must
     // not turn into an unlock-change event.
     #[serde(default)]
@@ -187,7 +189,11 @@ impl Reading {
     // Preserve the last valid sample on transport errors. An alertable change
     // needs the same evidence again after 60 s, even across a hub restart.
     fn update(&mut self, value: Value, now: i64, confirm: bool) -> Option<Value> {
+        self.attempt = None;
         if value["status"] == "unknown" {
+            if value.get("providers").is_some() || value.get("sources").is_some() {
+                self.attempt = Some(json!({"at":now,"result":value}));
+            }
             self.error = Some(value["reason"].as_str().unwrap_or("unknown").into());
             self.pending = None;
             return None;
@@ -222,6 +228,8 @@ struct Job {
     quality: bool,
     smtp: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
+    smtp_matrix: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     dns_check: bool,
     concurrency: usize,
     timeout: u64,
@@ -238,17 +246,19 @@ struct Job {
 #[derive(Default, Debug)]
 pub struct Lane {
     tx: Option<mpsc::Sender<String>>,
+    smtp_matrix: bool,
     job: Option<Job>,
     processing: bool,
     manual: bool,
     next: i64,
     revision: u64,
 }
-pub fn attach(app: &App, id: i64, tag: u64, tx: mpsc::Sender<String>) {
+pub fn attach(app: &App, id: i64, tag: u64, tx: mpsc::Sender<String>, smtp_matrix: bool) {
     if let Some(agent) =
         app.agents.write().unwrap_or_else(|e| e.into_inner()).get_mut(&id).filter(|a| a.session == tag)
     {
         agent.diagnostics.tx = Some(tx);
+        agent.diagnostics.smtp_matrix = smtp_matrix;
     }
 }
 
@@ -297,6 +307,7 @@ fn plan(
         media,
         quality,
         smtp: quality && cfg.smtp,
+        smtp_matrix: false,
         dns_check: cfg.dns_check,
         timeout: cfg.timeout,
         retries: cfg.retries,
@@ -314,7 +325,7 @@ fn tick(app: &App, now: i64) -> Result<()> {
         if !policy.media && !policy.quality {
             continue;
         }
-        let (manual, tag) = {
+        let (manual, tag, smtp_matrix) = {
             let mut agents = app.agents.write().unwrap_or_else(|e| e.into_inner());
             let Some(agent) = agents.get_mut(&id) else { continue };
             let lane = &mut agent.diagnostics;
@@ -342,12 +353,13 @@ fn tick(app: &App, now: i64) -> Result<()> {
                 continue;
             }
             lane.next = now + 30;
-            (lane.manual, agent.session)
+            (lane.manual, agent.session, lane.smtp_matrix)
         };
         let Some(node) = app.db.node(id)? else { continue };
         let source = format!("{}/{}/{}/{}", node.ip, node.ip_other, node.ipv4, node.ipv6);
         let last = app.db.diagnostic(id)?;
-        let Some(job) = plan(&cfg, policy, &last, source, now, manual) else { continue };
+        let Some(mut job) = plan(&cfg, policy, &last, source, now, manual) else { continue };
+        job.smtp_matrix = job.smtp && smtp_matrix;
         let frame = json!({"method":"diagnostics.run","params":job}).to_string();
         let mut agents = app.agents.write().unwrap_or_else(|e| e.into_inner());
         if let Some(agent) = agents.get_mut(&id).filter(|a| a.session == tag) {
@@ -375,8 +387,41 @@ pub async fn schedule(app: Shared) {
 struct Report {
     family: u8,
     ip: Option<IpAddr>,
-    smtp: Option<String>,
+    smtp: Option<Value>,
     media: BTreeMap<String, Value>,
+}
+
+fn smtp_result(raw: Option<&Value>, matrix: bool) -> Result<Value> {
+    let Some(raw) = raw else { return Ok(json!({"status":"unknown","reason":"unknown"})) };
+    let valid = |s: &str| matches!(s, "connected" | "unreachable" | "timeout" | "unknown");
+    if !matrix {
+        let state =
+            raw.as_str().filter(|s| valid(s)).ok_or_else(|| anyhow::anyhow!("invalid smtp status"))?;
+        return Ok(match state {
+            "timeout" | "unknown" => json!({"status":"unknown","reason":state}),
+            _ => json!({"status":state}),
+        });
+    }
+    const PROVIDERS: [&str; 5] = ["gmail", "outlook", "yahoo", "qq", "163"];
+    ensure!(
+        raw.as_object().is_some_and(|o| o.len() == PROVIDERS.len())
+            && PROVIDERS.iter().all(|k| raw[k].as_str().is_some_and(valid)),
+        "invalid smtp matrix"
+    );
+    let count = |state: &str| PROVIDERS.iter().filter(|k| raw[**k] == state).count();
+    let connected = count("connected");
+    let status = if connected > 0 {
+        "connected"
+    } else if count("unreachable") == PROVIDERS.len() {
+        "unreachable"
+    } else {
+        "unknown"
+    };
+    let mut result = json!({"status":status,"providers":raw,"connected":connected});
+    if status == "unknown" {
+        result["reason"] = if count("timeout") > 0 { "timeout" } else { "unknown" }.into();
+    }
+    Ok(result)
 }
 
 pub fn receive(app: &Shared, id: i64, tag: u64, value: Value) {
@@ -524,15 +569,7 @@ async fn finish(app: &App, id: i64, tag: u64, job: Job, mut value: Value) -> Res
             f.ip = r.ip;
             let mut results = quality::lookup(app, &cfg, r.ip).await;
             if job.smtp {
-                let state = r.smtp.as_deref().unwrap_or("unknown");
-                ensure!(
-                    matches!(state, "connected" | "unreachable" | "timeout" | "unknown"),
-                    "invalid smtp status"
-                );
-                let observation = match state {
-                    "timeout" | "unknown" => json!({"status":"unknown","reason":state}),
-                    _ => json!({"status":state}),
-                };
+                let observation = smtp_result(r.smtp.as_ref(), job.smtp_matrix)?;
                 results.insert("smtp".into(), observation);
             }
             for (key, v) in results {
@@ -640,6 +677,22 @@ mod tests {
         app.db.set("theme_config:default", r#"{"networkChecks":{"home":["youtube"]}}"#).unwrap();
         (app, id, cfg)
     }
+    #[test]
+    fn smtp_matrix_validates_and_retains_partial_results() {
+        let mut raw = json!({"gmail":"timeout","outlook":"unknown","yahoo":"timeout","qq":"connected","163":"unreachable"});
+        assert_eq!(smtp_result(Some(&raw), true).unwrap()["connected"], 1);
+        assert!(smtp_result(Some(&raw), false).is_err());
+        assert_eq!(smtp_result(Some(&json!("connected")), false).unwrap()["status"], "connected");
+        raw["qq"] = "timeout".into();
+        let mut sample = Reading::default();
+        sample.update(smtp_result(Some(&raw), true).unwrap(), 1, false);
+        assert_eq!(sample.attempt.unwrap()["result"]["providers"], raw);
+        raw["qq"] = "invalid".into();
+        assert!(smtp_result(Some(&raw), true).is_err());
+        raw["other"] = "connected".into();
+        assert!(smtp_result(Some(&raw), true).is_err());
+    }
+
     #[test]
     fn new_nodes_inherit_checks_only_on_creation_and_never_inherit_public_access() {
         let app = App::for_test(Db::open(":memory:").unwrap());
@@ -808,6 +861,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn smtp_details_require_capability_and_quality_visibility() {
+        for capable in [false, true] {
+            let (app, id, mut cfg) = setup();
+            cfg.smtp = true;
+            cfg.blacklist = false;
+            cfg.nodes.insert(id, Policy { quality: true, public_quality: true, ..Default::default() });
+            app.db.set("diagnostics", &serde_json::to_string(&cfg).unwrap()).unwrap();
+            let (tx, _rx) = mpsc::channel(1);
+            app.agents.write().unwrap().insert(id, agent_ws::Agent::new(12, tx));
+            let (sender, mut receiver) = mpsc::channel(1);
+            attach(&app, id, 12, sender, capable);
+            tick(&app, 100000).unwrap();
+            tick(&app, 100065).unwrap();
+            let frame: Value = serde_json::from_str(&receiver.try_recv().unwrap()).unwrap();
+            assert_eq!(frame["params"].get("smtp_matrix"), capable.then_some(&Value::Bool(true)));
+            let job = app.agents.write().unwrap().get_mut(&id).unwrap().diagnostics.job.take().unwrap();
+            let smtp = if capable {
+                json!({"gmail":"timeout","outlook":"unknown","yahoo":"timeout","qq":"connected","163":"unreachable"})
+            } else {
+                json!("connected")
+            };
+            finish(&app, id, 12, job, json!({"reports":[{"family":4,"media":{},"smtp":smtp}]}))
+                .await
+                .unwrap();
+            let read = || detail(State(app.clone()), HeaderMap::new(), Path(id));
+            let report = body(read().await).await;
+            let result = &report["families"]["4"]["quality"]["smtp"]["result"];
+            assert_eq!(result["status"], "connected");
+            assert_eq!(result.get("providers").is_some(), capable);
+            cfg.nodes.get_mut(&id).unwrap().public_quality = false;
+            app.db.set("diagnostics", &serde_json::to_string(&cfg).unwrap()).unwrap();
+            assert_eq!(read().await.status(), 404);
+        }
+    }
+
+    #[tokio::test]
     async fn dispatch_persist_and_redact() {
         let (app, id, mut cfg) = setup();
         let tag = 12;
@@ -816,7 +905,7 @@ mod tests {
         let (sender, mut rx) = mpsc::channel(1);
         tick(&app, 100000).unwrap();
         assert!(rx.try_recv().is_err());
-        attach(&app, id, tag, sender);
+        attach(&app, id, tag, sender, false);
         tick(&app, 100001).unwrap();
         tick(&app, 100065).unwrap();
         let frame: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
